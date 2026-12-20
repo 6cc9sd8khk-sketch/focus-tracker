@@ -62,3 +62,8 @@ create policy "own recurring" on public.recurring for all
   using (user_id = auth.uid()) with check (user_id = auth.uid());
 create policy "own tasks"     on public.tasks     for all
   using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+-- Права: только вошедший пользователь (роль authenticated), у анонимов доступа нет.
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on public.projects, public.recurring, public.tasks to authenticated;
+revoke all on public.projects, public.recurring, public.tasks from anon;

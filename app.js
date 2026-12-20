@@ -86,6 +86,7 @@ const I = {
   forward: svg('<path d="M20 7H9a5 5 0 0 0 0 10h3"/><path d="m16 3 4 4-4 4"/>'),
   note: svg('<path d="M5 6h14M5 11h14M5 16h9"/>'),
   x: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
+  key: svg('<circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7M16 7l3 3M13.5 9.5l2 2"/>'),
   more: svg('<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>'),
 };
 
@@ -120,6 +121,10 @@ function makeSupabase(url, key) {
       if (error) throw error;
     },
     async signOut() { await sb.auth.signOut(); },
+    async changePassword(password) {
+      const { error } = await sb.auth.updateUser({ password });
+      if (error) throw error;
+    },
     async loadAll() {
       const [tasks, projects, recurring] = await Promise.all([selectAll('tasks'), selectAll('projects'), selectAll('recurring')]);
       return { tasks, projects, recurring };
@@ -159,6 +164,7 @@ function makeLocal() {
     async session() { return { user: { email: 'демо-режим' } }; },
     async signIn() {},
     async signOut() { try { localStorage.removeItem('focus.mode'); } catch { /* */ } },
+    async changePassword() {},
     async loadAll() { return read(); },
     async insert(table, rows) { const db = read(); db[table].push(...rows); write(db); },
     async update(table, id, patch, match) {
@@ -579,7 +585,8 @@ function viewSidebar() {
       ${S.addingProject ? `<form data-form="project"><input class="side-input" name="name" placeholder="Название проекта" data-focus="new-project" autocomplete="off"></form>` : ''}
       ${!S.projects.length && !S.addingProject ? `<div class="note" style="margin:4px 10px">Проектов пока нет</div>` : ''}
     </nav>
-    <div class="side-foot"><span class="who">${esc(S.email)}</span>
+    <div class="side-foot"><span class="who">${api.kind === 'local' ? 'Демо-режим' : 'Синхронизировано'}</span>
+      ${api.kind === 'local' ? '' : `<button class="icon-btn" data-act="change-password" title="Сменить пароль" aria-label="Сменить пароль">${I.key}</button>`}
       <button class="icon-btn" data-act="logout" title="Выйти" aria-label="Выйти">${I.logout}</button></div>
   </aside>`;
 }
@@ -770,7 +777,10 @@ function viewProjects() {
       <li><form class="add" data-form="project"><span class="plus">${I.plus}</span>
         <input name="name" placeholder="Новый проект" autocomplete="off" data-focus="new-project-m"></form></li>
     </ul>
-    <button class="btn ghost" data-act="logout">${I.logout} Выйти${S.email ? ` · ${esc(S.email)}` : ''}</button>`;
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      ${api.kind === 'local' ? '' : `<button class="btn ghost" data-act="change-password">${I.key} Сменить пароль</button>`}
+      <button class="btn ghost" data-act="logout">${I.logout} Выйти</button>
+    </div>`;
 }
 
 function viewProject() {
@@ -1148,10 +1158,12 @@ async function saveEditor() {
 function viewLogin() {
   return `<div class="auth"><div class="auth-card">
     <img class="mark" src="assets/icon.svg" alt="">
-    <h1>Фокус</h1><p>Войди, чтобы открыть свои задачи</p>
+    <h1>Фокус</h1><p>Введи пароль, чтобы открыть свои задачи</p>
     <form data-form="login">
-      <input class="text-input" type="email" name="email" placeholder="Почта" autocomplete="username" required>
-      <input class="text-input" type="password" name="password" placeholder="Пароль" autocomplete="current-password" required>
+      ${CONFIG.loginEmail
+        ? `<input type="email" name="email" value="${esc(CONFIG.loginEmail)}" autocomplete="username" hidden>`
+        : `<input class="text-input" type="email" name="email" placeholder="Почта" autocomplete="username" required>`}
+      <input class="text-input" type="password" name="password" placeholder="Пароль" autocomplete="current-password" required autofocus>
       <button class="btn primary wide" type="submit">Войти</button>
       <div class="auth-err">${esc(S.loginError)}</div>
     </form>
@@ -1272,6 +1284,15 @@ document.addEventListener('click', async (ev) => {
       await api.signOut();
       location.reload();
       break;
+    case 'change-password': {
+      const p1 = prompt('Новый пароль (минимум 8 символов)');
+      if (!p1) return;
+      if (p1.length < 8) { toast('Пароль слишком короткий — нужно минимум 8 символов'); return; }
+      const p2 = prompt('Повтори новый пароль');
+      if (p1 !== p2) { toast('Пароли не совпали'); return; }
+      try { await api.changePassword(p1); toast('Пароль изменён'); } catch (e) { console.error(e); toast('Не удалось сменить пароль'); }
+      break;
+    }
     case 'exit-demo':
       try { localStorage.removeItem('focus.mode'); } catch { /* */ }
       location.href = location.pathname;
@@ -1310,7 +1331,7 @@ document.addEventListener('submit', async (ev) => {
       S.loginError = '';
       await enterApp();
     } catch (e) {
-      S.loginError = /invalid/i.test(e?.message || '') ? 'Неверная почта или пароль' : 'Не получилось войти. Проверь интернет.';
+      S.loginError = /invalid/i.test(e?.message || '') ? (CONFIG.loginEmail ? 'Неверный пароль' : 'Неверная почта или пароль') : 'Не получилось войти. Проверь интернет.';
       render();
     }
   } else if (kind === 'setup') {
