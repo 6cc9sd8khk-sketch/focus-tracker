@@ -546,7 +546,7 @@ async function reload() {
 /* ==========================================================================
    Морфинг DOM и анимации
    Вместо полной перерисовки обновляем только изменившиеся узлы — так
-   работают CSS-переходы (вода в капсулах, линза дня, галочки).
+   работают CSS-переходы (металл в капсулах, линза дня, галочки).
    ========================================================================== */
 
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -694,42 +694,28 @@ function countUp(scope) {
   });
 }
 
-/** Галочка: всплеск пузырей из чекбокса и пузыри в капсуле дня. */
-function celebrate(rect, date) {
+/** Галочка: тонкое кольцо от чекбокса и блик металла по строке и капсуле дня. */
+function sheen(host, duration = 900, delay = 0) {
+  const el = document.createElement('span');
+  el.className = 'fx fx-sheen';
+  host.appendChild(el);
+  el.animate([{ transform: 'translateX(-120%)', opacity: 0 }, { opacity: 1, offset: 0.2 }, { transform: 'translateX(260%)', opacity: 0 }],
+    { duration, delay, easing: 'cubic-bezier(.4,0,.2,1)', fill: 'backwards' }).onfinish = () => el.remove();
+}
+
+function celebrate(rect, date, id) {
   if (reduceMotion.matches) return;
   const layer = $('#fx');
-  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
   const ring = document.createElement('span');
   ring.className = 'fx-ring';
-  Object.assign(ring.style, { left: `${cx}px`, top: `${cy}px` });
+  Object.assign(ring.style, { left: `${rect.left + rect.width / 2}px`, top: `${rect.top + rect.height / 2}px` });
   layer.appendChild(ring);
-  ring.animate([{ transform: 'translate(-50%,-50%) scale(0.6)', opacity: 0.9 }, { transform: 'translate(-50%,-50%) scale(2.8)', opacity: 0 }],
-    { duration: 700, easing: 'cubic-bezier(.2,.8,.2,1)' }).onfinish = () => ring.remove();
-  for (let i = 0; i < 10; i++) {
-    const b = document.createElement('span');
-    b.className = 'fx-bubble';
-    const size = 4 + Math.random() * 8;
-    Object.assign(b.style, { left: `${cx}px`, top: `${cy}px`, width: `${size}px`, height: `${size}px` });
-    layer.appendChild(b);
-    const dx = (Math.random() - 0.5) * 60, dy = -(40 + Math.random() * 80);
-    b.animate([
-      { transform: 'translate(-50%,-50%) scale(0.2)', opacity: 0 },
-      { transform: `translate(calc(-50% + ${dx * 0.45}px), calc(-50% + ${dy * 0.35}px)) scale(1)`, opacity: 1, offset: 0.25 },
-      { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(0.85)`, opacity: 0 },
-    ], { duration: 750 + Math.random() * 550, delay: Math.random() * 90, easing: 'cubic-bezier(.2,.6,.3,1)', fill: 'backwards' }).onfinish = () => b.remove();
-  }
+  ring.animate([{ transform: 'translate(-50%,-50%) scale(0.7)', opacity: 0.8 }, { transform: 'translate(-50%,-50%) scale(2.4)', opacity: 0 }],
+    { duration: 800, easing: 'cubic-bezier(.16,1,.3,1)' }).onfinish = () => ring.remove();
+  const row = id && document.querySelector(`[data-key="t:${id}"]`);
+  if (row) sheen(row, 1000, 60);
   const vessel = date && document.querySelector(`[data-key="d:${date}"] .vessel`);
-  if (vessel) {
-    for (let i = 0; i < 7; i++) {
-      const b = document.createElement('span');
-      b.className = 'fx fx-bubble in';
-      const size = 3 + Math.random() * 5;
-      Object.assign(b.style, { left: `${12 + Math.random() * 76}%`, bottom: '-8px', width: `${size}px`, height: `${size}px` });
-      vessel.appendChild(b);
-      b.animate([{ transform: 'translateY(0)', opacity: 0 }, { opacity: 0.95, offset: 0.2 }, { transform: `translateY(-${36 + Math.random() * 56}px)`, opacity: 0 }],
-        { duration: 1200 + Math.random() * 700, delay: 200 + i * 90, easing: 'ease-out', fill: 'backwards' }).onfinish = () => b.remove();
-    }
-  }
+  if (vessel) sheen(vessel, 1300, 450);
 }
 
 /* ==========================================================================
@@ -904,7 +890,7 @@ function addRow({ date = null, project_id = null, key, placeholder = 'Новая
 
 const level = (pct) => `transform:translateY(${(100 - Math.max(0, Math.min(1, pct)) * 100).toFixed(1)}%)`;
 
-/** Стеклянная сфера с водой: насколько наполнен день. */
+/** Стеклянная сфера с жидким металлом: насколько наполнен день. */
 function orb(pct) {
   return `<div class="orb" role="img" aria-label="Наполнено на ${Math.round(pct * 100)}%">
     <span class="water" style="${level(pct)}"></span><span class="orb-val tnum">${Math.round(pct * 100)}%</span></div>`;
@@ -968,7 +954,7 @@ function viewDay(d) {
   const previews = previewsOn(d);
 
   let sub;
-  if (!st.total) sub = past ? 'Тихий день — задач не было' : previews.length ? `${previews.length} ${plural(previews.length, 'повтор', 'повтора', 'повторов')} на этот день` : 'Чистая вода — задач пока нет';
+  if (!st.total) sub = past ? 'Тихий день — задач не было' : previews.length ? `${previews.length} ${plural(previews.length, 'повтор', 'повтора', 'повторов')} на этот день` : 'Чистый лист — задач пока нет';
   else if (past) sub = `${st.done} из ${st.done + st.slipped} сделано${st.slipped ? ` · перелилось дальше: ${st.slipped}` : ''}`;
   else if (st.done === st.total) sub = `${st.done} из ${st.total} · день наполнен до краёв`;
   else sub = `${st.done} из ${st.total} · наполнен на ${Math.round(pct * 100)} %`;
@@ -1252,13 +1238,13 @@ function viewStats() {
 }
 
 const chartDefs = (id) => `<defs>
-  <linearGradient id="${id}w" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9be4ff"/><stop offset="0.45" stop-color="#3b9dff"/><stop offset="1" stop-color="#1350cf"/></linearGradient>
-  <linearGradient id="${id}a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd79a"/><stop offset="1" stop-color="#ff9530"/></linearGradient>
-  <linearGradient id="${id}g" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff" stop-opacity="0.42"/><stop offset="0.38" stop-color="#fff" stop-opacity="0.06"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
-  <linearGradient id="${id}f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb04a" stop-opacity="0.28"/><stop offset="1" stop-color="#ffb04a" stop-opacity="0"/></linearGradient>
+  <linearGradient id="${id}w" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#2b2b30"/><stop offset="0.22" stop-color="#e9e9ee"/><stop offset="0.42" stop-color="#9c9ca4"/><stop offset="0.7" stop-color="#26262b"/><stop offset="1" stop-color="#76767e"/></linearGradient>
+  <linearGradient id="${id}a" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#3c6a86"/><stop offset="0.25" stop-color="#cfeafc"/><stop offset="0.5" stop-color="#82c4ed"/><stop offset="1" stop-color="#2d5873"/></linearGradient>
+  <linearGradient id="${id}g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.35"/><stop offset="0.12" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+  <linearGradient id="${id}f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#82c4ed" stop-opacity="0.22"/><stop offset="1" stop-color="#82c4ed" stop-opacity="0"/></linearGradient>
 </defs>`;
 
-/** Стеклянная колба: пустая трубка + вода + блик. */
+/** Стеклянная колба: пустая трубка + металл + блик. */
 function tube(x, w, top, base, r) {
   return `<rect x="${x}" y="${top}" width="${w}" height="${base - top}" rx="${r}" class="tube"/>`;
 }
@@ -1289,7 +1275,7 @@ function chartDays(cur, prev) {
         </g></g>`;
     }
     const pv = prev.days[i]?.done || 0;
-    if (pv) out += `<line x1="${bx - 7}" x2="${bx + bw + 7}" y1="${y(pv)}" y2="${y(pv)}" stroke="rgba(190,215,255,0.55)" stroke-width="1.5" stroke-dasharray="3 3"/>`;
+    if (pv) out += `<line x1="${bx - 7}" x2="${bx + bw + 7}" y1="${y(pv)}" y2="${y(pv)}" stroke="rgba(255,255,255,0.45)" stroke-width="1.5" stroke-dasharray="3 3"/>`;
     const total = x.done + x.slipped;
     if (total) out += `<text class="val" x="${cx}" y="${base - hDone - hSlip - 9}" text-anchor="middle">${x.done}${x.slipped ? `<tspan fill="var(--orange)"> +${x.slipped}</tspan>` : ''}</text>`;
     out += `<text class="${x.d === S.today ? 'today-lbl' : ''}" x="${cx}" y="${H - 8}" text-anchor="middle">${WD_SHORT[i]} ${parse(x.d).getDate()}</text>`;
@@ -1452,7 +1438,7 @@ async function saveEditor() {
 
 /* ---------- Вход и настройка ---------- */
 
-const authOrb = () => `<div class="auth-orb" aria-hidden="true"><span class="water"></span><span class="orb-glint"></span></div>`;
+const authOrb = () => `<img class="auth-lq" src="assets/liquid.webp" alt="" aria-hidden="true">`;
 
 function viewLogin() {
   return `<div class="auth"><div class="auth-card">
@@ -1544,7 +1530,7 @@ document.addEventListener('click', async (ev) => {
       const wasOpen = t?.status === 'open';
       const rect = el.getBoundingClientRect();
       const pending = toggleDone(id);
-      if (wasOpen) celebrate(rect, byId(S.tasks, id)?.date);
+      if (wasOpen) celebrate(rect, byId(S.tasks, id)?.date, id);
       await pending;
       break;
     }

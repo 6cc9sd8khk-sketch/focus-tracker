@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Фокус</title>
   <meta name="description" content="Личный трекер задач по дням недели">
-  <meta name="theme-color" content="#04101f">
+  <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
@@ -17,12 +17,19 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@200;300;400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js"></script>
 </head>
 <body>
-  <div class="ocean" aria-hidden="true"><div class="rays"></div><div class="rays rays-2"></div><div class="bubbles"><i style="--x:33.1%;--s:5.5px;--d:27.7s;--dl:-2.2s;--w:2px"></i><i style="--x:37.1%;--s:4.6px;--d:25.1s;--dl:-1.1s;--w:-4px"></i><i style="--x:8.7%;--s:4.9px;--d:23.6s;--dl:-24.8s;--w:-23px"></i><i style="--x:23.4%;--s:10.3px;--d:33.1s;--dl:-17.3s;--w:-6px"></i><i style="--x:95.7%;--s:4.5px;--d:31.5s;--dl:-8.7s;--w:-21px"></i><i style="--x:13.3%;--s:7.1px;--d:30.7s;--dl:-5.4s;--w:5px"></i><i style="--x:63.3%;--s:7.7px;--d:25.9s;--dl:-1.9s;--w:-26px"></i><i style="--x:21.8%;--s:10.8px;--d:23.7s;--dl:-9.4s;--w:5px"></i><i style="--x:45.5%;--s:7.0px;--d:30.3s;--dl:-21.0s;--w:-15px"></i><i style="--x:57.1%;--s:9.3px;--d:31.8s;--dl:-21.9s;--w:-13px"></i><i style="--x:96.1%;--s:5.2px;--d:23.5s;--dl:-22.7s;--w:-21px"></i><i style="--x:48.9%;--s:4.4px;--d:28.0s;--dl:-22.9s;--w:4px"></i><i style="--x:86.0%;--s:7.1px;--d:28.5s;--dl:-17.8s;--w:5px"></i><i style="--x:45.8%;--s:12.4px;--d:33.0s;--dl:-14.2s;--w:10px"></i></div></div>
+  <div class="bg" aria-hidden="true">
+    <img class="lq lq-1" src="assets/liquid.webp" alt="">
+    <img class="lq lq-2" src="assets/liquid.webp" alt="">
+    <svg class="mk mk-a" viewBox="0 0 200 40"><path class="ln" d="M8 20 H150"/><circle class="dt" cx="8" cy="20" r="2.4"/><path class="cr" d="M164 20 H196 M180 4 V36"/></svg>
+    <svg class="mk mk-b" viewBox="0 0 40 40"><path class="cr" d="M4 20 H36 M20 4 V36"/></svg>
+    <svg class="mk mk-c" viewBox="0 0 160 40"><path class="cr" d="M4 20 H28 M16 8 V32"/><path class="ln" d="M44 20 H152"/><circle class="dt" cx="152" cy="20" r="2.2"/></svg>
+    <span class="micro">focus · sscod2010</span>
+  </div>
   <div id="root"><div class="boot"><div class="spinner"></div></div></div>
   <div id="sheet-root"></div>
   <div id="toast" role="status" aria-live="polite"></div>
