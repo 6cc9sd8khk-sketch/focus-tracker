@@ -323,7 +323,7 @@ async function toggleDone(id) {
     await patchTask(id, { status: 'open', done_at: null });
   } else {
     const patch = { status: 'done', done_at: new Date().toISOString() };
-    if (!t.date || t.date > S.today) patch.date = S.today;
+    if (!t.date || (t.date > S.today && !t.recurring_id)) patch.date = S.today;
     if (!t.original_date) patch.original_date = patch.date || t.date;
     await patchTask(id, patch);
   }
@@ -877,8 +877,23 @@ function ghostItem(t, text) {
 }
 
 function previewItem(r, d) {
-  return `<li class="task ghost preview" data-key="v:${r.id}:${d}"><span class="ghost-mark">${I.repeat}</span>
-    <div class="task-body" data-act="nav" data-view="recurring"><div class="task-title"><span>${esc(r.title)}</span></div><div class="task-meta">Повтор · появится в этот день</div></div></li>`;
+  const p = project(r.project_id);
+  return `<li class="task preview" data-key="v:${r.id}:${d}">
+    <button class="check" data-act="toggle-preview" data-id="${r.id}" data-date="${d}" aria-label="Выполнено">${I.check}</button>
+    <div class="task-body" data-act="nav" data-view="recurring"><div class="task-title"><span>${esc(r.title)}</span></div>
+      <div class="task-meta">${p ? `<span class="m"><span class="dot" style="background:${color(p.color)}"></span>${esc(p.name)}</span>` : ''}<span class="m">${I.repeat}повтор</span></div></div></li>`;
+}
+
+/** Отметка повтора на будущий день: создаём экземпляр сразу выполненным. */
+async function completePreview(ruleId, d) {
+  const r = byId(S.recurring, ruleId);
+  if (!r || S.tasks.some((t) => t.recurring_id === r.id && t.original_date === d)) return;
+  const t = newTask({ title: r.title, project_id: r.project_id, date: d, original_date: d, recurring_id: r.id,
+    status: 'done', done_at: new Date().toISOString(), sort: Date.parse(r.created_at) || 0 });
+  S.tasks.push(t);
+  render();
+  const ok = await persist(() => api.insertIgnore('tasks', [t], 'recurring_id,original_date'));
+  if (ok && !ok.length) await reload().then(render); // уже создано на другом устройстве
 }
 
 function addRow({ date = null, project_id = null, key, placeholder = 'Новая задача' }) {
@@ -1525,6 +1540,14 @@ document.addEventListener('click', async (ev) => {
       break;
     case 'week-today': S.week = weekStart(S.today); S.selected = S.today; render(); break;
 
+    case 'toggle-preview': {
+      const rect = el.getBoundingClientRect();
+      const d = el.dataset.date;
+      const pending = completePreview(id, d);
+      celebrate(rect, d, null);
+      await pending;
+      break;
+    }
     case 'toggle': {
       const t = byId(S.tasks, id);
       const wasOpen = t?.status === 'open';
