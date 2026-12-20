@@ -389,10 +389,35 @@ async function deleteProject(id) {
 /* ---------- Повторы ---------- */
 
 /** Создаёт экземпляры повторяющихся задач на сегодня и будущие дни видимой недели. */
+/** Последний день текущей недели: дальше повторы не создаются, а только показываются. */
+const horizon = () => addDays(weekStart(S.today), 6);
+
+/** Экземпляр повтора, который никто не трогал: его можно безопасно убрать и создать заново. */
+const untouchedInstance = (t) => t.recurring_id && t.status === 'open' && t.date === t.original_date && !t.notes && !t.carry_count;
+
+/** Будущие повторы за пределами текущей недели — только превью, в базе их нет. */
+function previewsOn(d) {
+  if (d <= horizon()) return [];
+  return S.recurring.filter((r) => r.active && r.weekdays.includes(wdIdx(d)) && d >= r.start_date
+    && !S.tasks.some((t) => t.recurring_id === r.id && t.original_date === d));
+}
+
+/** Открытые задачи проекта: повтор показываем одной строкой — ближайшим экземпляром. */
+function projectOpen(pid) {
+  const seen = new Set();
+  return S.tasks.filter((t) => t.project_id === pid && t.status === 'open')
+    .sort((a, b) => (a.date || '9999') < (b.date || '9999') ? -1 : (a.date || '9999') > (b.date || '9999') ? 1 : a.sort - b.sort)
+    .filter((t) => {
+      if (!t.recurring_id) return true;
+      if (seen.has(t.recurring_id)) return false;
+      seen.add(t.recurring_id);
+      return true;
+    });
+}
+
 async function ensureRecurring() {
   const dates = new Set();
   for (const d of range7(weekStart(S.today))) if (d >= S.today) dates.add(d);
-  for (const d of range7(S.week)) if (d >= S.today) dates.add(d);
 
   const rows = [];
   for (const r of S.recurring) {
@@ -432,6 +457,10 @@ async function saveRule() {
     await persist(() => api.update('recurring', r.id, patch));
     await removeFutureInstances(r.id);
   } else {
+    if (S.recurring.some((x) => x.title.trim().toLowerCase() === title.toLowerCase())) {
+      toast('Такой повтор уже есть — его можно изменить в списке ниже');
+      return;
+    }
     const r = { id: uid(), title, weekdays, project_id: f.project_id, start_date: S.today, active: true, created_at: new Date().toISOString() };
     S.recurring.push(r);
     await persist(() => api.insert('recurring', [r]));
@@ -494,6 +523,13 @@ async function maintain() {
       if (ok === false) conflict = true;
     }
     if (conflict) await reload();
+
+    // Раньше повторы создавались на каждую пролистанную неделю — убираем лишние копии.
+    const extra = S.tasks.filter((t) => untouchedInstance(t) && t.date > horizon()).map((t) => t.id);
+    if (extra.length) {
+      S.tasks = S.tasks.filter((t) => !extra.includes(t.id));
+      await persist(() => api.remove('tasks', extra));
+    }
     await ensureRecurring();
   } finally {
     maintaining = false;
@@ -508,13 +544,211 @@ async function reload() {
 }
 
 /* ==========================================================================
+   Морфинг DOM и анимации
+   Вместо полной перерисовки обновляем только изменившиеся узлы — так
+   работают CSS-переходы (вода в капсулах, линза дня, галочки).
+   ========================================================================== */
+
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const SPRING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const keyOf = (n) => (n.nodeType === 1 ? n.getAttribute('data-key') : null);
+const isFx = (n) => n.nodeType === 1 && n.classList.contains('fx');
+const nextReal = (n) => { while (n && isFx(n)) n = n.nextSibling; return n; };
+const flippable = (n) => { const k = keyOf(n); return !!k && !k.startsWith('d:') && !k.startsWith('c:'); };
+
+function morph(target, html, removed = null) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  patchChildren(target, tpl.content, removed);
+}
+
+function patchChildren(from, to, removed) {
+  const keyed = new Map();
+  const loose = [];
+  for (let c = from.firstChild; c; c = c.nextSibling) {
+    if (isFx(c)) continue;
+    const k = keyOf(c);
+    if (k) keyed.set(k, c); else loose.push(c);
+  }
+  let li = 0;
+  let cursor = nextReal(from.firstChild);
+  for (const nc of Array.from(to.childNodes)) {
+    const k = keyOf(nc);
+    let match = null;
+    if (k) {
+      match = keyed.get(k) || null;
+      if (match && match.nodeName !== nc.nodeName) match = null;
+      if (match) keyed.delete(k);
+    } else {
+      for (let j = li; j < Math.min(loose.length, li + 4); j++) {
+        if (loose[j].nodeName === nc.nodeName) { match = loose[j]; li = j + 1; break; }
+      }
+    }
+    const node = match || nc;
+    if (match) patchNode(match, nc, removed);
+    if (node === cursor) cursor = nextReal(cursor.nextSibling);
+    else from.insertBefore(node, cursor);
+  }
+  while (cursor) {
+    const next = nextReal(cursor.nextSibling);
+    if (removed && keyOf(cursor)) removed.push({ node: cursor, parent: from });
+    from.removeChild(cursor);
+    cursor = next;
+  }
+}
+
+function patchNode(a, b, removed) {
+  if (a.nodeType !== 1) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+  for (const at of Array.from(a.attributes)) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
+  for (const at of Array.from(b.attributes)) if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
+  const tag = a.nodeName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (a !== document.activeElement) {
+      const v = tag === 'TEXTAREA' ? b.textContent : (b.getAttribute('value') ?? '');
+      if (a.value !== v) a.value = v;
+    }
+    if (tag === 'TEXTAREA') return;
+  }
+  patchChildren(a, b, removed);
+}
+
+function measure(scope) {
+  const m = new Map();
+  scope.querySelectorAll('[data-key]').forEach((el) => { if (!isFx(el) && flippable(el)) m.set(keyOf(el), el.getBoundingClientRect()); });
+  return m;
+}
+
+/** Плавно двигает строки на новые места, проявляет новые, растворяет удалённые. */
+function playFlip(scope, first, removed) {
+  let entering = 0;
+  scope.querySelectorAll('[data-key]').forEach((el) => {
+    if (isFx(el) || !flippable(el)) return;
+    const a = first.get(keyOf(el));
+    if (!a) {
+      el.animate([{ opacity: 0, transform: 'translateY(-8px) scale(0.98)' }, { opacity: 1, transform: 'none' }],
+        { duration: 460, easing: SPRING, delay: Math.min(entering++, 6) * 35, fill: 'backwards' });
+      return;
+    }
+    const b = el.getBoundingClientRect();
+    const dx = a.left - b.left, dy = a.top - b.top;
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+    el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 560, easing: SPRING });
+  });
+  for (const { node, parent } of removed) {
+    const a = first.get(keyOf(node));
+    if (!a || !parent.isConnected || !flippable(node)) continue;
+    const p = parent.getBoundingClientRect();
+    node.classList.add('fx');
+    Object.assign(node.style, {
+      position: 'absolute', left: `${a.left - p.left - parent.clientLeft}px`, top: `${a.top - p.top - parent.clientTop}px`,
+      width: `${a.width}px`, height: `${a.height}px`, margin: '0', pointerEvents: 'none', zIndex: '2',
+    });
+    parent.appendChild(node);
+    node.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: 'translateY(-6px) scale(0.97)', filter: 'blur(3px)' }],
+      { duration: 320, easing: 'ease-out', fill: 'forwards' }).onfinish = () => node.remove();
+  }
+}
+
+/** Переход между экранами, неделями и днями. */
+function playView(prev, ctx) {
+  const content = $('.content');
+  if (!content) return;
+  const [pv, pp, pm, pw, psel] = prev ? prev.split('|') : [];
+  const [v, p, m, w, sel] = ctx.split('|');
+  const same = prev && pv === v && pp === p && pm === m;
+  if (same && pw !== w) {
+    const dir = w > pw ? 1 : -1;
+    content.querySelectorAll('.strip, .day-panel, .board, .stats-body').forEach((el, i) => el.animate(
+      [{ opacity: 0, transform: `translateX(${dir * 36}px)` }, { opacity: 1, transform: 'none' }],
+      { duration: 520, delay: i * 40, easing: SPRING, fill: 'backwards' }));
+    content.querySelectorAll('.page-head h1, .page-head .eyebrow').forEach((el) => el.animate(
+      [{ opacity: 0.2 }, { opacity: 1 }], { duration: 400, easing: 'ease-out' }));
+    countUp(content);
+    return;
+  }
+  if (same && psel !== sel) {
+    $('.day-panel')?.animate([{ opacity: 0, transform: 'translateY(8px)', filter: 'blur(4px)' }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
+      { duration: 420, easing: SPRING });
+    return;
+  }
+  Array.from(content.children).forEach((el, i) => el.animate(
+    [{ opacity: 0, transform: 'translateY(14px)', filter: 'blur(6px)' }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
+    { duration: 640, delay: Math.min(i, 6) * 60, easing: SPRING, fill: 'backwards' }));
+  countUp(content);
+}
+
+function countUp(scope) {
+  scope.querySelectorAll('[data-count]').forEach((el) => {
+    const to = Number(el.dataset.count);
+    if (!Number.isFinite(to) || to === 0) return;
+    const suffix = el.dataset.suffix || '';
+    const t0 = performance.now(), dur = 1000;
+    const step = (t) => {
+      if (!el.isConnected) return;
+      const k = Math.min(1, (t - t0) / dur);
+      el.textContent = Math.round(to * (1 - Math.pow(1 - k, 3))) + suffix;
+      if (k < 1) requestAnimationFrame(step);
+    };
+    el.textContent = `0${suffix}`;
+    requestAnimationFrame(step);
+  });
+}
+
+/** Галочка: всплеск пузырей из чекбокса и пузыри в капсуле дня. */
+function celebrate(rect, date) {
+  if (reduceMotion.matches) return;
+  const layer = $('#fx');
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const ring = document.createElement('span');
+  ring.className = 'fx-ring';
+  Object.assign(ring.style, { left: `${cx}px`, top: `${cy}px` });
+  layer.appendChild(ring);
+  ring.animate([{ transform: 'translate(-50%,-50%) scale(0.6)', opacity: 0.9 }, { transform: 'translate(-50%,-50%) scale(2.8)', opacity: 0 }],
+    { duration: 700, easing: 'cubic-bezier(.2,.8,.2,1)' }).onfinish = () => ring.remove();
+  for (let i = 0; i < 10; i++) {
+    const b = document.createElement('span');
+    b.className = 'fx-bubble';
+    const size = 4 + Math.random() * 8;
+    Object.assign(b.style, { left: `${cx}px`, top: `${cy}px`, width: `${size}px`, height: `${size}px` });
+    layer.appendChild(b);
+    const dx = (Math.random() - 0.5) * 60, dy = -(40 + Math.random() * 80);
+    b.animate([
+      { transform: 'translate(-50%,-50%) scale(0.2)', opacity: 0 },
+      { transform: `translate(calc(-50% + ${dx * 0.45}px), calc(-50% + ${dy * 0.35}px)) scale(1)`, opacity: 1, offset: 0.25 },
+      { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(0.85)`, opacity: 0 },
+    ], { duration: 750 + Math.random() * 550, delay: Math.random() * 90, easing: 'cubic-bezier(.2,.6,.3,1)', fill: 'backwards' }).onfinish = () => b.remove();
+  }
+  const vessel = date && document.querySelector(`[data-key="d:${date}"] .vessel`);
+  if (vessel) {
+    for (let i = 0; i < 7; i++) {
+      const b = document.createElement('span');
+      b.className = 'fx fx-bubble in';
+      const size = 3 + Math.random() * 5;
+      Object.assign(b.style, { left: `${12 + Math.random() * 76}%`, bottom: '-8px', width: `${size}px`, height: `${size}px` });
+      vessel.appendChild(b);
+      b.animate([{ transform: 'translateY(0)', opacity: 0 }, { opacity: 0.95, offset: 0.2 }, { transform: `translateY(-${36 + Math.random() * 56}px)`, opacity: 0 }],
+        { duration: 1200 + Math.random() * 700, delay: 200 + i * 90, easing: 'ease-out', fill: 'backwards' }).onfinish = () => b.remove();
+    }
+  }
+}
+
+/* ==========================================================================
    Рендер
    ========================================================================== */
 
+let lastCtx = null;
+const ctxKey = () => [S.view, S.view === 'project' ? S.project : '', S.view === 'week' ? S.mode : '', S.week,
+  S.view === 'week' && S.mode === 'day' ? S.selected : ''].join('|');
+
 function render() {
   const root = $('#root');
-  if (S.screen === 'setup') { root.innerHTML = viewSetup(); return; }
-  if (S.screen === 'login') { root.innerHTML = viewLogin(); return; }
+  if (S.screen === 'setup' || S.screen === 'login') {
+    const html = S.screen === 'setup' ? viewSetup() : viewLogin();
+    if (root.dataset.screen !== S.screen) root.innerHTML = html; else morph(root, html);
+    root.dataset.screen = S.screen;
+    lastCtx = null;
+    return;
+  }
   if (S.screen !== 'app') return;
 
   // Сохраняем фокус и позицию курсора
@@ -523,7 +757,7 @@ function render() {
   const caret = focusKey && 'selectionStart' in active ? active.selectionStart : null;
   const typed = focusKey ? active.value : null;
 
-  root.innerHTML = `
+  const html = `
     ${api.kind === 'local' ? `<div class="demo-bar">Демо-режим: данные хранятся только в этом браузере.<button data-act="exit-demo">Подключить базу</button></div>` : ''}
     <div class="app">
       ${viewSidebar()}
@@ -531,14 +765,28 @@ function render() {
       ${viewTabbar()}
     </div>`;
 
+  const ctx = ctxKey();
+  const fresh = root.dataset.screen !== 'app';
+  const motion = !reduceMotion.matches;
+  const items = motion && !fresh && ctx === lastCtx;
+  const first = items ? measure(root) : null;
+  const removed = items ? [] : null;
+  if (fresh) root.innerHTML = html; else morph(root, html, removed);
+  root.dataset.screen = 'app';
+
   if (focusKey) {
     const el = document.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`);
-    if (el) {
+    if (el && el !== document.activeElement) {
       if (typed !== null && el.value === '' && typed) el.value = typed;
       el.focus();
       if (caret !== null) try { el.setSelectionRange(caret, caret); } catch { /* */ }
     }
   }
+  if (motion) {
+    if (items) playFlip(root, first, removed);
+    else if (ctx !== lastCtx) playView(fresh ? null : lastCtx, ctx);
+  }
+  lastCtx = ctx;
   renderSheet();
 }
 
@@ -564,7 +812,7 @@ function navItem(view, icon, label, count, extra = '') {
 function viewSidebar() {
   const todayOpen = S.tasks.filter((t) => t.date === S.today && t.status === 'open').length;
   const projects = S.projects.map((p) => {
-    const n = S.tasks.filter((t) => t.project_id === p.id && t.status === 'open').length;
+    const n = projectOpen(p.id).length;
     const active = S.view === 'project' && S.project === p.id;
     return `<button class="nav-item ${active ? 'active' : ''}" data-act="open-project" data-id="${p.id}">
       <span class="dot" style="background:${color(p.color)}"></span><span class="label">${esc(p.name)}</span>
@@ -596,7 +844,9 @@ function viewTabbar() {
     const active = S.view === view || (view === 'projects' && S.view === 'project');
     return `<button class="tab ${active ? 'active' : ''}" data-act="nav" data-view="${view}">${icon}<span>${label}</span></button>`;
   };
-  return `<nav class="tabbar">
+  const order = ['week', 'inbox', 'recurring', 'projects', 'stats'];
+  const idx = Math.max(0, order.indexOf(S.view === 'project' ? 'projects' : S.view));
+  return `<nav class="tabbar"><span class="tab-lens" style="--i:${idx}"></span>
     ${tab('week', I.week, 'Неделя')}
     ${tab('inbox', I.inbox, 'Входящие')}
     ${tab('recurring', I.repeat, 'Повторы')}
@@ -607,14 +857,17 @@ function viewTabbar() {
 
 /* ---------- Элементы задач ---------- */
 
-function taskMeta(t, { showProject = true, showDate = false } = {}) {
+function taskMeta(t, opts = {}) {
+  const { showProject = true, showDate = false } = opts;
   const parts = [];
   if (showDate && t.date) parts.push(`<span class="m">${relDay(t.date)}</span>`);
   const p = showProject && project(t.project_id);
   if (p) parts.push(`<span class="m"><span class="dot" style="background:${color(p.color)}"></span>${esc(p.name)}</span>`);
   if (t.carry_count > 0 && t.status !== 'done') parts.push(`<span class="m carry" title="Сколько дней задача переносилась">${I.carry}${t.carry_count}</span>`);
   else if (t.carry_count > 0) parts.push(`<span class="m" title="Переносилась">${I.carry}${t.carry_count}</span>`);
-  if (t.recurring_id) parts.push(`<span class="m" title="Повторяющаяся">${I.repeat}</span>`);
+  const rule = t.recurring_id && opts.showRule && byId(S.recurring, t.recurring_id);
+  if (rule) parts.push(`<span class="m">${I.repeat}${weekdaysLabel(rule.weekdays).toLowerCase()}</span>`);
+  else if (t.recurring_id) parts.push(`<span class="m" title="Повторяющаяся">${I.repeat}</span>`);
   if (t.notes) parts.push(`<span class="m" title="Есть заметка">${I.note}</span>`);
   return parts.length ? `<div class="task-meta">${parts.join('')}</div>` : '';
 }
@@ -624,34 +877,37 @@ function taskItem(t, opts = {}) {
   const quick = opts.quick ? `<div class="task-quick">
       <button class="btn small" data-act="move" data-id="${t.id}" data-date="${S.today}">Сегодня</button>
       <button class="btn small hide-mobile" data-act="move" data-id="${t.id}" data-date="${addDays(S.today, 1)}">Завтра</button></div>` : '';
-  return `<li class="task ${t.status === 'done' ? 'done' : ''}" data-id="${t.id}" ${draggable}>
+  return `<li class="task ${t.status === 'done' ? 'done' : ''}" data-key="t:${t.id}" data-id="${t.id}" ${draggable}>
     <button class="check" data-act="toggle" data-id="${t.id}" aria-label="${t.status === 'done' ? 'Вернуть в работу' : 'Выполнено'}">${I.check}</button>
     <div class="task-body" data-act="edit" data-id="${t.id}">
-      <div class="task-title">${esc(t.title)}</div>${taskMeta(t, opts)}
+      <div class="task-title"><span>${esc(t.title)}</span></div>${taskMeta(t, opts)}
     </div>${quick}
   </li>`;
 }
 
 function ghostItem(t, text) {
-  return `<li class="task ghost"><span class="ghost-mark">${t.status === 'missed' ? I.x : I.forward}</span>
-    <div class="task-body" data-act="edit" data-id="${t.id}"><div class="task-title">${esc(t.title)}</div><div class="task-meta">${text}</div></div></li>`;
+  return `<li class="task ghost" data-key="g:${t.id}"><span class="ghost-mark">${t.status === 'missed' ? I.x : I.forward}</span>
+    <div class="task-body" data-act="edit" data-id="${t.id}"><div class="task-title"><span>${esc(t.title)}</span></div><div class="task-meta">${text}</div></div></li>`;
+}
+
+function previewItem(r, d) {
+  return `<li class="task ghost preview" data-key="v:${r.id}:${d}"><span class="ghost-mark">${I.repeat}</span>
+    <div class="task-body" data-act="nav" data-view="recurring"><div class="task-title"><span>${esc(r.title)}</span></div><div class="task-meta">Повтор · появится в этот день</div></div></li>`;
 }
 
 function addRow({ date = null, project_id = null, key, placeholder = 'Новая задача' }) {
-  return `<li><form class="add" data-form="add" data-date="${date || ''}" data-project="${project_id || ''}">
+  return `<li data-key="a:${key}"><form class="add" data-form="add" data-date="${date || ''}" data-project="${project_id || ''}">
     <span class="plus">${I.plus}</span>
     <input name="title" placeholder="${placeholder}" autocomplete="off" enterkeyhint="done" data-focus="${key}">
   </form></li>`;
 }
 
-function ring(pct) {
-  const r = 19, c = 2 * Math.PI * r;
-  const off = c * (1 - pct);
-  return `<div class="ring"><svg viewBox="0 0 46 46">
-      <circle cx="23" cy="23" r="${r}" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="4"/>
-      <circle cx="23" cy="23" r="${r}" fill="none" stroke="var(--accent)" stroke-width="4" stroke-linecap="round"
-        stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${off.toFixed(2)}" style="transition:stroke-dashoffset .5s var(--ease)"/>
-    </svg><span>${Math.round(pct * 100)}%</span></div>`;
+const level = (pct) => `transform:translateY(${(100 - Math.max(0, Math.min(1, pct)) * 100).toFixed(1)}%)`;
+
+/** Стеклянная сфера с водой: насколько наполнен день. */
+function orb(pct) {
+  return `<div class="orb" role="img" aria-label="Наполнено на ${Math.round(pct * 100)}%">
+    <span class="water" style="${level(pct)}"></span><span class="orb-val tnum">${Math.round(pct * 100)}%</span></div>`;
 }
 
 /* ---------- Неделя ---------- */
@@ -666,22 +922,25 @@ function viewWeek() {
   const strip = days.map((d) => {
     const st = dayStats(d);
     const total = st.total;
-    const pctDone = total ? (st.done / total) * 100 : 0;
-    const pctSlip = total ? (st.slipped / total) * 100 : 0;
-    const cls = [d === S.selected && S.mode === 'day' ? 'selected' : '', d === S.today ? 'today' : '', d < S.today ? 'past' : ''].join(' ');
-    return `<button class="day ${cls}" data-act="select-day" data-date="${d}" data-drop="${d}">
+    const fill = total ? st.done / total : 0;
+    const previews = total ? 0 : previewsOn(d).length;
+    const cls = [d === S.selected && S.mode === 'day' ? 'selected' : '', d === S.today ? 'today' : '', d < S.today ? 'past' : '', fill === 1 ? 'full' : ''].join(' ');
+    return `<button class="day ${cls}" data-key="d:${d}" data-act="select-day" data-date="${d}" data-drop="${d}"
+        aria-label="${WD_LONG[wdIdx(d)]}, ${dayMonth(d)}: ${total ? `сделано ${st.done} из ${total}` : 'задач нет'}">
+      <span class="vessel"><span class="water" style="${level(fill)}"></span></span>
       <span class="day-wd">${WD_SHORT[wdIdx(d)]}</span>
       <span class="day-num">${parse(d).getDate()}</span>
-      <span class="day-meter"><i style="width:${pctDone}%"></i><b style="width:${pctSlip}%"></b></span>
-      <span class="day-count">${total ? `${st.done}/${total}` : '—'}</span>
+      <span class="day-count tnum">${total ? `${st.done}/${total}` : previews ? `${I.repeat}${previews}` : '·'}</span>
+      ${st.slipped ? `<span class="drip tnum" title="Перелилось в следующий день: ${st.slipped}">${st.slipped}</span>` : ''}
     </button>`;
   }).join('');
+  const selIdx = Math.max(0, days.indexOf(S.selected));
 
   return `
     <header class="page-head">
       <div><div class="eyebrow">${month} · ${weekRange(ws)}</div><h1>Неделя ${weekNumber(ws)}</h1></div>
       <div class="head-actions">
-        <div class="segmented hide-mobile">
+        <div class="segmented hide-mobile" style="--i:${S.mode === 'board' ? 1 : 0}"><span class="seg-thumb"></span>
           <button class="${S.mode === 'day' ? 'on' : ''}" data-act="mode" data-mode="day">День</button>
           <button class="${S.mode === 'board' ? 'on' : ''}" data-act="mode" data-mode="board">Вся неделя</button>
         </div>
@@ -692,7 +951,7 @@ function viewWeek() {
         </div>
       </div>
     </header>
-    ${S.mode === 'board' ? viewBoard(days) : `<div class="strip">${strip}</div>${viewDay(S.selected)}`}`;
+    ${S.mode === 'board' ? viewBoard(days) : `<div class="strip"><span class="lens" style="--i:${selIdx}"></span>${strip}</div>${viewDay(S.selected)}`}`;
 }
 
 function viewDay(d) {
@@ -704,40 +963,45 @@ function viewDay(d) {
     ...slippedFrom(d).map((t) => ghostItem(t, t.status === 'done' ? `Перенесено и сделано ${relDay(t.date).toLowerCase()}` : 'Перенесено на следующий день')),
   ] : [];
 
-  let sub;
-  if (!st.total) sub = past ? 'В этот день задач не было' : 'Задач пока нет';
-  else if (past) sub = `${st.done} из ${st.done + st.slipped} сделано${st.slipped ? ` · ${st.slipped} ${plural(st.slipped, 'перенос', 'переноса', 'переносов')}` : ''}`;
-  else sub = `${st.done} из ${st.total} сделано`;
-
   const heading = d === S.today ? 'Сегодня' : d === addDays(S.today, 1) ? 'Завтра' : WD_LONG[wdIdx(d)];
   const pct = st.total ? st.done / (past ? st.done + st.slipped || 1 : st.total) : 0;
+  const previews = previewsOn(d);
 
-  const rows = items.map((t) => taskItem(t)).join('') + ghosts.join('');
-  const empty = !rows && past ? `<li class="empty-row">Пусто</li>` : '';
+  let sub;
+  if (!st.total) sub = past ? 'Тихий день — задач не было' : previews.length ? `${previews.length} ${plural(previews.length, 'повтор', 'повтора', 'повторов')} на этот день` : 'Чистая вода — задач пока нет';
+  else if (past) sub = `${st.done} из ${st.done + st.slipped} сделано${st.slipped ? ` · перелилось дальше: ${st.slipped}` : ''}`;
+  else if (st.done === st.total) sub = `${st.done} из ${st.total} · день наполнен до краёв`;
+  else sub = `${st.done} из ${st.total} · наполнен на ${Math.round(pct * 100)} %`;
 
-  return `
+  const rows = items.map((t) => taskItem(t)).join('') + ghosts.join('') + previews.map((r) => previewItem(r, d)).join('');
+  const empty = !rows && past ? `<li class="empty-row">Тихий день</li>` : '';
+
+  return `<div class="day-panel">
     <div class="panel-head">
       <div><h2>${heading}</h2><div class="sub">${heading === WD_LONG[wdIdx(d)] ? '' : `${WD_LONG[wdIdx(d)]}, `}${dayMonth(d)} · ${sub}</div></div>
-      ${st.total ? ring(pct) : ''}
+      ${st.total || !past ? orb(pct) : ''}
     </div>
     <ul class="group" data-drop="${past ? '' : d}">
       ${rows}${empty}
       ${past ? '' : addRow({ date: d, key: `add-${d}`, placeholder: d === S.today ? 'Что сделать сегодня?' : 'Новая задача' })}
     </ul>
     ${!past && d === S.today && openTasks().some((t) => t.carry_count >= 3 && t.date === d)
-      ? `<p class="note">Задачи с ${I.carry.replace('class="ic"', 'class="ic" style="width:12px;height:12px;vertical-align:-1px"')} переносятся уже несколько дней. Может, разбить их на шаги поменьше или убрать во Входящие?</p>` : ''}`;
+      ? `<p class="note">Задачи с ${I.carry.replace('class="ic"', 'class="ic" style="width:12px;height:12px;vertical-align:-1px"')} переливаются из дня в день. Может, разбить их на шаги поменьше или убрать во Входящие?</p>` : ''}
+  </div>`;
 }
 
 function viewBoard(days) {
   return `<div class="board">${days.map((d) => {
     const items = tasksOn(d);
     const past = d < S.today;
-    const ghosts = past ? [...missedOn(d), ...slippedFrom(d)].map((t) => ghostItem(t, t.status === 'missed' ? 'Пропущено' : 'Перенесено')).join('') : '';
+    const ghosts = past ? [...missedOn(d), ...slippedFrom(d)].map((t) => ghostItem(t, t.status === 'missed' ? 'Пропущено' : 'Перелилось')).join('') : '';
+    const previews = previewsOn(d).map((r) => previewItem(r, d)).join('');
     const st = dayStats(d);
-    return `<section class="col ${d === S.today ? 'today' : ''}" data-drop="${past ? '' : d}">
+    return `<section class="col ${d === S.today ? 'today' : ''} ${past ? 'past' : ''}" data-key="c:${d}" data-drop="${past ? '' : d}">
+      <span class="vessel"><span class="water" style="${level(st.total ? st.done / st.total : 0)}"></span></span>
       <div class="col-head"><span class="wd">${WD_SHORT[wdIdx(d)]}</span><span class="num">${parse(d).getDate()}</span>
         <span class="cnt">${st.total ? `${st.done}/${st.total}` : ''}</span></div>
-      <ul class="group" style="border:0;border-radius:0;margin:0;background:none">${items.map((t) => taskItem(t, { showProject: true })).join('')}${ghosts}</ul>
+      <ul class="group bare">${items.map((t) => taskItem(t, { showProject: true })).join('')}${ghosts}${previews}</ul>
       ${past ? '' : `<form class="add" data-form="add" data-date="${d}" data-project=""><span class="plus">${I.plus}</span>
         <input name="title" placeholder="Добавить" autocomplete="off" data-focus="board-${d}"></form>`}
     </section>`;
@@ -764,8 +1028,8 @@ function viewInbox() {
 
 function viewProjects() {
   const list = S.projects.map((p) => {
-    const n = S.tasks.filter((t) => t.project_id === p.id && t.status === 'open').length;
-    return `<li class="task" data-act="open-project" data-id="${p.id}" style="cursor:pointer">
+    const n = projectOpen(p.id).length;
+    return `<li class="task" data-key="p:${p.id}" data-act="open-project" data-id="${p.id}" style="cursor:pointer">
       <span class="ghost-mark" style="width:22px;display:grid;place-items:center"><span style="width:10px;height:10px;border-radius:50%;background:${color(p.color)}"></span></span>
       <div class="task-body"><div class="task-title">${esc(p.name)}</div><div class="task-meta">${n} ${plural(n, 'открытая задача', 'открытые задачи', 'открытых задач')}</div></div>
       <span style="color:var(--text-4)">${I.right}</span></li>`;
@@ -785,8 +1049,7 @@ function viewProjects() {
 
 function viewProject() {
   const p = project(S.project);
-  const open = S.tasks.filter((t) => t.project_id === p.id && t.status === 'open')
-    .sort((a, b) => (a.date || '9999') < (b.date || '9999') ? -1 : (a.date || '9999') > (b.date || '9999') ? 1 : a.sort - b.sort);
+  const open = projectOpen(p.id);
   const doneN = S.tasks.filter((t) => t.project_id === p.id && t.status === 'done').length;
   return `
     <header class="page-head">
@@ -799,7 +1062,7 @@ function viewProject() {
       </div>
     </header>
     <ul class="group">
-      ${open.map((t) => taskItem(t, { showProject: false, showDate: true, quick: !t.date })).join('')}
+      ${open.map((t) => taskItem(t, { showProject: false, showDate: true, showRule: true, quick: !t.date })).join('')}
       ${addRow({ project_id: p.id, key: `add-p-${p.id}`, placeholder: 'Новая задача (без даты)' })}
     </ul>`;
 }
@@ -822,10 +1085,10 @@ function viewRecurring() {
         if (r.weekdays.includes(wdIdx(d))) { next = relDay(d).toLowerCase(); break; }
       }
     }
-    return `<li class="rule ${r.active ? '' : 'off'}">
+    return `<li class="rule ${r.active ? '' : 'off'}" data-key="r:${r.id}">
       <span class="rule-ic">${I.repeat}</span>
       <div class="task-body" data-act="rf-edit" data-id="${r.id}">
-        <div class="task-title">${esc(r.title)}</div>
+        <div class="task-title"><span>${esc(r.title)}</span></div>
         <div class="task-meta"><span class="m">${weekdaysLabel(r.weekdays)}</span>
           ${p ? `<span class="m"><span class="dot" style="background:${color(p.color)}"></span>${esc(p.name)}</span>` : ''}
           ${r.active ? (next ? `<span class="m">дальше: ${next}</span>` : '') : '<span class="m">на паузе</span>'}</div>
@@ -927,12 +1190,12 @@ function viewStats() {
   if (future) insight = 'Эта неделя ещё не началась. Статистика появится, когда начнёшь закрывать задачи.';
   else if (cur.done + cur.slipped === 0) insight = 'За этот период пока нет данных. Закрой пару задач — и здесь появится картина недели.';
   else {
-    const kTxt = `<b>${fmtPct(cur.k)}</b> задач ${isCurrent ? 'переезжают' : 'переехало'} на следующий день`;
+    const kTxt = `<b>${fmtPct(cur.k)}</b> ${isCurrent ? 'переливается' : 'перелилось'} на следующий день`;
     let cmp = '';
     if (prev.k !== null && cur.k !== null) {
       const d = Math.round((cur.k - prev.k) * 100);
       if (d < 0) cmp = ` — на <b>${Math.abs(d)} п.п. меньше</b>, чем неделей раньше. Так держать.`;
-      else if (d > 0) cmp = ` — на <b>${d} п.п. больше</b>, чем неделей раньше. Попробуй планировать на день меньше задач.`;
+      else if (d > 0) cmp = ` — на <b>${d} п.п. больше</b>, чем неделей раньше. Попробуй наливать в день поменьше задач.`;
       else cmp = ' — как и неделей раньше.';
     } else cmp = '.';
     insight = `${isCurrent ? 'На этой неделе' : 'За эту неделю'} сделано <b>${cur.done} ${plural(cur.done, 'задача', 'задачи', 'задач')}</b>, ${kTxt}${cmp}`;
@@ -949,17 +1212,18 @@ function viewStats() {
         <button data-act="week-shift" data-n="1" aria-label="Следующая неделя">${I.right}</button>
       </div></div>
     </header>
+    <div class="stats-body">
     <p class="insight">${insight}</p>
 
     <div class="kpis">
       <div class="kpi"><div class="kpi-label">Сделано</div>
-        <div class="kpi-value">${cur.done}</div>
+        <div class="kpi-value"><span data-count="${cur.done}">${cur.done}</span></div>
         <div class="kpi-row">${deltaChip(cur.done, prev.done + prev.slipped ? prev.done : null)}<span>к прошлой неделе</span></div></div>
-      <div class="kpi"><div class="kpi-label">Переносы</div>
-        <div class="kpi-value">${fmtPct(cur.k)}</div>
+      <div class="kpi"><div class="kpi-label">Перелилось</div>
+        <div class="kpi-value">${cur.k === null ? '—' : `<span data-count="${Math.round(cur.k * 100)}" data-suffix="%">${fmtPct(cur.k)}</span>`}</div>
         <div class="kpi-row">${deltaChip(cur.k, prev.k, { lowerIsBetter: true, points: true })}<span>${cur.slipped} из ${cur.done + cur.slipped}</span></div></div>
       <div class="kpi"><div class="kpi-label">Чистая серия</div>
-        <div class="kpi-value">${streak}<small>${plural(streak, 'день', 'дня', 'дней')}</small></div>
+        <div class="kpi-value"><span data-count="${streak}">${streak}</span><small>${plural(streak, 'день', 'дня', 'дней')}</small></div>
         <div class="kpi-row"><span>подряд без переносов</span></div></div>
       <div class="kpi"><div class="kpi-label">Лучший день</div>
         <div class="kpi-value">${best ? WD_SHORT[best.i] : '—'}<small>${best ? WD_LONG[best.i].toLowerCase() : ''}</small></div>
@@ -968,8 +1232,8 @@ function viewStats() {
 
     <div class="card chart-card">
       <div class="chart-head"><h3>По дням</h3>
-        <div class="legend"><span><i style="background:var(--accent)"></i>Сделано</span>
-          <span><i style="background:var(--orange)"></i>Перенесено</span>
+        <div class="legend"><span><i class="water-dot"></i>Сделано</span>
+          <span><i style="background:var(--orange)"></i>Перелилось</span>
           <span><i class="line" style="background:var(--text-3)"></i>Сделано неделей раньше</span></div></div>
       ${chartDays(cur, prevFull)}
     </div>
@@ -980,39 +1244,54 @@ function viewStats() {
     </div>
 
     ${chronic.length ? `<div class="group-title">Хронические переносы<span class="aside">задачи, которые всё время откладываются</span></div>
-      <ul class="group">${chronic.map((t) => `<li class="task" data-id="${t.id}">
+      <ul class="group">${chronic.map((t) => `<li class="task" data-key="t:${t.id}" data-id="${t.id}">
         <button class="check" data-act="toggle" data-id="${t.id}" aria-label="Выполнено">${I.check}</button>
-        <div class="task-body" data-act="edit" data-id="${t.id}"><div class="task-title">${esc(t.title)}</div>${taskMeta(t, { showDate: true })}</div>
-        <div class="task-quick"><button class="btn small" data-act="move" data-id="${t.id}" data-date="">Во Входящие</button></div></li>`).join('')}</ul>` : ''}`;
+        <div class="task-body" data-act="edit" data-id="${t.id}"><div class="task-title"><span>${esc(t.title)}</span></div>${taskMeta(t, { showDate: true })}</div>
+        <div class="task-quick"><button class="btn small" data-act="move" data-id="${t.id}" data-date="">Во Входящие</button></div></li>`).join('')}</ul>` : ''}
+    </div>`;
+}
+
+const chartDefs = (id) => `<defs>
+  <linearGradient id="${id}w" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9be4ff"/><stop offset="0.45" stop-color="#3b9dff"/><stop offset="1" stop-color="#1350cf"/></linearGradient>
+  <linearGradient id="${id}a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd79a"/><stop offset="1" stop-color="#ff9530"/></linearGradient>
+  <linearGradient id="${id}g" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff" stop-opacity="0.42"/><stop offset="0.38" stop-color="#fff" stop-opacity="0.06"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+  <linearGradient id="${id}f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb04a" stop-opacity="0.28"/><stop offset="1" stop-color="#ffb04a" stop-opacity="0"/></linearGradient>
+</defs>`;
+
+/** Стеклянная колба: пустая трубка + вода + блик. */
+function tube(x, w, top, base, r) {
+  return `<rect x="${x}" y="${top}" width="${w}" height="${base - top}" rx="${r}" class="tube"/>`;
 }
 
 function chartDays(cur, prev) {
-  const W = 720, H = 220, top = 24, bottom = 30, left = 8, right = 8;
+  const W = 720, H = 230, top = 26, bottom = 30, left = 8, right = 8;
   const plotH = H - top - bottom;
   const max = Math.max(1, ...cur.days.map((x) => x.done + x.slipped + (x.d === S.today ? x.open : 0)), ...prev.days.map((x) => x.done));
   const step = (W - left - right) / 7;
-  const bw = Math.min(44, step * 0.5);
+  const bw = Math.min(46, step * 0.5);
+  const r = bw / 2;
   const y = (v) => top + plotH - (v / max) * plotH;
-  let out = '';
-  // сетка
-  for (let g = 0; g <= 2; g++) {
-    const gy = top + (plotH * g) / 2;
-    out += `<line x1="${left}" x2="${W - right}" y1="${gy}" y2="${gy}" stroke="rgba(255,255,255,0.05)"/>`;
-  }
+  const base = top + plotH;
+  let out = chartDefs('cd');
   cur.days.forEach((x, i) => {
     const cx = left + step * i + step / 2;
     const bx = cx - bw / 2;
-    const base = top + plotH;
     const hDone = (x.done / max) * plotH;
     const hSlip = (x.slipped / max) * plotH;
-    const future = x.d > S.today;
-    if (!future && x.done + x.slipped === 0) out += `<rect x="${bx}" y="${base - 3}" width="${bw}" height="3" rx="1.5" fill="rgba(255,255,255,0.08)"/>`;
-    if (hDone) out += `<rect x="${bx}" y="${base - hDone}" width="${bw}" height="${hDone}" rx="5" fill="var(--accent)"/>`;
-    if (hSlip) out += `<rect x="${bx}" y="${base - hDone - hSlip - (hDone ? 2 : 0)}" width="${bw}" height="${hSlip}" rx="5" fill="var(--orange)" opacity="0.9"/>`;
+    out += tube(bx, bw, top, base, r);
+    if (hDone + hSlip) {
+      const h = hDone + hSlip;
+      out += `<g class="bar" style="--i:${i}"><clipPath id="cdc${i}"><rect x="${bx}" y="${base - h}" width="${bw}" height="${h}" rx="${Math.min(r, h / 2)}"/></clipPath>
+        <g clip-path="url(#cdc${i})">
+          ${hDone ? `<rect x="${bx}" y="${base - hDone}" width="${bw}" height="${hDone}" fill="url(#cdw)"/>` : ''}
+          ${hSlip ? `<rect x="${bx}" y="${base - h}" width="${bw}" height="${hSlip}" fill="url(#cda)"/>` : ''}
+          <rect x="${bx}" y="${base - h}" width="${bw}" height="${h}" fill="url(#cdg)"/>
+        </g></g>`;
+    }
     const pv = prev.days[i]?.done || 0;
-    if (pv) out += `<line x1="${bx - 6}" x2="${bx + bw + 6}" y1="${y(pv)}" y2="${y(pv)}" stroke="var(--text-3)" stroke-width="1.5" stroke-dasharray="3 3"/>`;
+    if (pv) out += `<line x1="${bx - 7}" x2="${bx + bw + 7}" y1="${y(pv)}" y2="${y(pv)}" stroke="rgba(190,215,255,0.55)" stroke-width="1.5" stroke-dasharray="3 3"/>`;
     const total = x.done + x.slipped;
-    if (total) out += `<text class="val" x="${cx}" y="${base - hDone - hSlip - 8}" text-anchor="middle">${x.done}${x.slipped ? `<tspan fill="var(--orange)"> +${x.slipped}</tspan>` : ''}</text>`;
+    if (total) out += `<text class="val" x="${cx}" y="${base - hDone - hSlip - 9}" text-anchor="middle">${x.done}${x.slipped ? `<tspan fill="var(--orange)"> +${x.slipped}</tspan>` : ''}</text>`;
     out += `<text class="${x.d === S.today ? 'today-lbl' : ''}" x="${cx}" y="${H - 8}" text-anchor="middle">${WD_SHORT[i]} ${parse(x.d).getDate()}</text>`;
   });
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Задачи по дням">${out}</svg>`;
@@ -1025,42 +1304,50 @@ function chartWeeks(endWs, metric) {
     const a = w > S.today ? null : weekAgg(w, upto);
     return { w, done: a ? a.done : null, k: a ? a.k : null };
   });
-  const W = 340, H = 170, top = 22, bottom = 26, left = 6, right = 6;
+  const W = 340, H = 176, top = 24, bottom = 26, left = 6, right = 6;
   const plotH = H - top - bottom;
+  const base = top + plotH;
   const step = (W - left - right) / 8;
-  let out = '';
-  for (let g = 0; g <= 2; g++) out += `<line x1="${left}" x2="${W - right}" y1="${top + (plotH * g) / 2}" y2="${top + (plotH * g) / 2}" stroke="rgba(255,255,255,0.05)"/>`;
+  const id = `cw${metric}`;
+  let out = chartDefs(id);
 
   if (metric === 'done') {
     const max = Math.max(1, ...data.map((x) => x.done || 0));
-    const bw = step * 0.52;
+    const bw = step * 0.5, r = bw / 2;
     data.forEach((x, i) => {
       const cx = left + step * i + step / 2;
       const last = i === data.length - 1;
+      out += tube(cx - bw / 2, bw, top, base, r);
       if (x.done) {
         const h = (x.done / max) * plotH;
-        out += `<rect x="${cx - bw / 2}" y="${top + plotH - h}" width="${bw}" height="${h}" rx="4" fill="var(--accent)" opacity="${last ? 1 : 0.45}"/>`;
-        out += `<text class="val" x="${cx}" y="${top + plotH - h - 6}" text-anchor="middle">${x.done}</text>`;
-      } else {
-        out += `<rect x="${cx - bw / 2}" y="${top + plotH - 2}" width="${bw}" height="2" rx="1" fill="rgba(255,255,255,0.08)"/>`;
+        out += `<g class="bar" style="--i:${i}" opacity="${last ? 1 : 0.55}">
+          <rect x="${cx - bw / 2}" y="${base - h}" width="${bw}" height="${h}" rx="${Math.min(r, h / 2)}" fill="url(#${id}w)"/>
+          <rect x="${cx - bw / 2}" y="${base - h}" width="${bw}" height="${h}" rx="${Math.min(r, h / 2)}" fill="url(#${id}g)"/></g>`;
+        out += `<text class="val" x="${cx}" y="${base - h - 7}" text-anchor="middle">${x.done}</text>`;
       }
       out += `<text x="${cx}" y="${H - 6}" text-anchor="middle" ${last ? 'class="today-lbl"' : ''}>${parse(x.w).getDate()}.${pad(parse(x.w).getMonth() + 1)}</text>`;
     });
   } else {
+    for (let g = 0; g <= 2; g++) out += `<line x1="${left}" x2="${W - right}" y1="${top + (plotH * g) / 2}" y2="${top + (plotH * g) / 2}" stroke="rgba(255,255,255,0.05)"/>`;
     const pts = data.map((x, i) => ({ x: left + step * i + step / 2, v: x.k, last: i === data.length - 1, w: x.w }));
     const max = Math.max(0.2, ...pts.map((p) => p.v ?? 0));
     const yy = (v) => top + plotH - (v / max) * plotH;
     const valid = pts.filter((p) => p.v !== null);
     if (valid.length > 1) {
-      const d = valid.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(1)},${yy(p.v).toFixed(1)}`).join(' ');
-      const area = `${d} L${valid[valid.length - 1].x.toFixed(1)},${top + plotH} L${valid[0].x.toFixed(1)},${top + plotH} Z`;
-      out += `<path d="${area}" fill="var(--orange)" opacity="0.08"/>`;
-      out += `<path d="${d}" fill="none" stroke="var(--orange)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+      // сглаженная кривая
+      let d = `M${valid[0].x.toFixed(1)},${yy(valid[0].v).toFixed(1)}`;
+      for (let i = 1; i < valid.length; i++) {
+        const a = valid[i - 1], b = valid[i], mx = (a.x + b.x) / 2;
+        d += ` C${mx.toFixed(1)},${yy(a.v).toFixed(1)} ${mx.toFixed(1)},${yy(b.v).toFixed(1)} ${b.x.toFixed(1)},${yy(b.v).toFixed(1)}`;
+      }
+      const area = `${d} L${valid[valid.length - 1].x.toFixed(1)},${base} L${valid[0].x.toFixed(1)},${base} Z`;
+      out += `<path class="area" d="${area}" fill="url(#${id}f)"/>`;
+      out += `<path class="line" d="${d}" pathLength="1" fill="none" stroke="var(--orange)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`;
     }
     pts.forEach((p) => {
       if (p.v !== null) {
-        out += `<circle cx="${p.x}" cy="${yy(p.v)}" r="${p.last ? 4 : 3}" fill="${p.last ? 'var(--orange)' : 'var(--surface)'}" stroke="var(--orange)" stroke-width="1.5"/>`;
-        if (p.last || valid.length <= 4) out += `<text class="val" x="${p.x}" y="${yy(p.v) - 9}" text-anchor="middle">${Math.round(p.v * 100)}%</text>`;
+        out += `<circle class="pt" cx="${p.x}" cy="${yy(p.v)}" r="${p.last ? 4.5 : 3}" fill="${p.last ? 'var(--orange)' : 'var(--surface)'}" stroke="var(--orange)" stroke-width="1.6"/>`;
+        if (p.last || valid.length <= 4) out += `<text class="val" x="${p.x}" y="${yy(p.v) - 10}" text-anchor="middle">${Math.round(p.v * 100)}%</text>`;
       }
       out += `<text x="${p.x}" y="${H - 6}" text-anchor="middle" ${p.last ? 'class="today-lbl"' : ''}>${parse(p.w).getDate()}.${pad(parse(p.w).getMonth() + 1)}</text>`;
     });
@@ -1086,11 +1373,21 @@ function captureEditor() {
   if (no) S.ed.notes = no.value;
 }
 
+let sheetToken = 0;
+function closeSheetDom(root) {
+  if (!root.firstElementChild || root.classList.contains('closing')) return;
+  if (reduceMotion.matches) { root.innerHTML = ''; return; }
+  const token = ++sheetToken;
+  root.classList.add('closing');
+  setTimeout(() => { if (token !== sheetToken) return; root.innerHTML = ''; root.classList.remove('closing'); }, 260);
+}
+
 function renderSheet() {
   const root = $('#sheet-root');
-  if (!S.ed) { root.innerHTML = ''; return; }
+  if (!S.ed) { closeSheetDom(root); return; }
   const t = byId(S.tasks, S.ed.id);
-  if (!t) { S.ed = null; root.innerHTML = ''; return; }
+  if (!t) { S.ed = null; closeSheetDom(root); return; }
+  if (root.classList.contains('closing')) { sheetToken++; root.innerHTML = ''; root.classList.remove('closing'); }
   const e = S.ed;
   const locked = t.status === 'missed' || t.status === 'cancelled';
 
@@ -1112,7 +1409,7 @@ function renderSheet() {
   if (rule) info.push(`Повтор: ${weekdaysLabel(rule.weekdays).toLowerCase()}`);
   info.push(`Создана ${dayMonth(iso(new Date(t.created_at)))}`);
 
-  root.innerHTML = `
+  morph(root, `
     <div class="scrim" data-act="ed-close"></div>
     <div class="sheet" role="dialog" aria-modal="true" aria-label="Задача">
       <div class="sheet-grabber"></div>
@@ -1133,7 +1430,7 @@ function renderSheet() {
         <button class="btn ghost" data-act="ed-close">Отмена</button>
         <button class="btn primary" data-act="ed-save">Готово</button>
       </div>
-    </div>`;
+    </div>`);
 }
 
 async function saveEditor() {
@@ -1155,15 +1452,17 @@ async function saveEditor() {
 
 /* ---------- Вход и настройка ---------- */
 
+const authOrb = () => `<div class="auth-orb" aria-hidden="true"><span class="water"></span><span class="orb-glint"></span></div>`;
+
 function viewLogin() {
   return `<div class="auth"><div class="auth-card">
-    <img class="mark" src="assets/icon.svg" alt="">
-    <h1>Фокус</h1><p>Введи пароль, чтобы открыть свои задачи</p>
+    ${authOrb()}
+    <h1>Фокус</h1><p>Наполняй день, а не распыляйся.</p>
     <form data-form="login">
       ${CONFIG.loginEmail
         ? `<input type="email" name="email" value="${esc(CONFIG.loginEmail)}" autocomplete="username" hidden>`
         : `<input class="text-input" type="email" name="email" placeholder="Почта" autocomplete="username" required>`}
-      <input class="text-input" type="password" name="password" placeholder="Пароль" autocomplete="current-password" required autofocus>
+      <input class="text-input" type="password" name="password" placeholder="Пароль" aria-label="Пароль" autocomplete="current-password" required autofocus>
       <button class="btn primary wide" type="submit">Войти</button>
       <div class="auth-err">${esc(S.loginError)}</div>
     </form>
@@ -1172,7 +1471,7 @@ function viewLogin() {
 
 function viewSetup() {
   return `<div class="auth"><div class="auth-card">
-    <img class="mark" src="assets/icon.svg" alt="">
+    ${authOrb()}
     <h1>Подключение</h1><p>Вставь адрес и публичный ключ проекта Supabase. Их можно найти в Project Settings → API.</p>
     <form data-form="setup">
       <input class="text-input" name="url" placeholder="https://xxxx.supabase.co" autocomplete="off" required>
@@ -1240,7 +1539,15 @@ document.addEventListener('click', async (ev) => {
       break;
     case 'week-today': S.week = weekStart(S.today); S.selected = S.today; render(); break;
 
-    case 'toggle': await toggleDone(id); break;
+    case 'toggle': {
+      const t = byId(S.tasks, id);
+      const wasOpen = t?.status === 'open';
+      const rect = el.getBoundingClientRect();
+      const pending = toggleDone(id);
+      if (wasOpen) celebrate(rect, byId(S.tasks, id)?.date);
+      await pending;
+      break;
+    }
     case 'edit': openEditor(id); break;
     case 'move': await moveTask(id, el.dataset.date || null); break;
 
