@@ -786,8 +786,48 @@ input[type="date"].text-input { color-scheme: dark; width: auto; height: 32px; f
 }
 
 .task:hover { background: linear-gradient(90deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.01)); }
-.task[draggable="true"] { cursor: grab; }
-.task.dragging { opacity: 0.35; }
+.task[data-drag] {
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.task.drag-press { transform: scale(0.985); transition: transform 0.35s var(--spring), background 0.25s; background: rgba(255, 255, 255, 0.05); }
+.task.drag-src { display: none !important; }
+
+/* пустое место, куда ляжет задача */
+.drag-slot {
+  list-style: none;
+  margin: 4px 8px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  box-sizing: border-box;
+}
+.col .drag-slot { margin: 4px 6px; border-radius: 12px; }
+
+/* летящая копия задачи */
+.drag-ghost {
+  position: fixed !important;
+  z-index: 1000;
+  margin: 0 !important;
+  min-height: 0 !important;
+  border-radius: 16px;
+  overflow: hidden;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+  will-change: transform, left, top;
+  background: linear-gradient(180deg, rgba(44, 44, 50, 0.92), rgba(18, 18, 22, 0.94)) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: 0 28px 60px -14px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.2), 0 0 40px -10px rgba(255, 255, 255, 0.18) !important;
+}
+.drag-ghost .group { margin: 0; }
+.drag-ghost .task { background: none; }
+.drag-ghost .task-quick { display: none; }
+.drag-ghost.col .task { padding: 10px 11px; }
+
+body.is-dragging, body.is-dragging * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
 
 /* чекбокс — стеклянный пузырь, при выполнении наполняется хромом */
 .check {

@@ -220,6 +220,9 @@ const S = {
 
 let api = null;
 
+/** Состояние перетаскивания (см. раздел «Перетаскивание»). Пока тянем, перерисовку откладываем. */
+const DRAG = { on: false, pending: false };
+
 const byId = (arr, id) => arr.find((x) => x.id === id);
 const project = (id) => (id ? byId(S.projects, id) : null);
 
@@ -727,6 +730,7 @@ const ctxKey = () => [S.view, S.view === 'project' ? S.project : '', S.view === 
   S.view === 'week' && S.mode === 'day' ? S.selected : ''].join('|');
 
 function render() {
+  if (DRAG.on) { DRAG.pending = true; return; }
   const root = $('#root');
   if (S.screen === 'setup' || S.screen === 'login') {
     const html = S.screen === 'setup' ? viewSetup() : viewLogin();
@@ -859,7 +863,7 @@ function taskMeta(t, opts = {}) {
 }
 
 function taskItem(t, opts = {}) {
-  const draggable = t.status === 'open' ? 'draggable="true"' : '';
+  const draggable = t.status === 'open' ? 'data-drag' : '';
   const quick = opts.quick ? `<div class="task-quick">
       <button class="btn small" data-act="move" data-id="${t.id}" data-date="${S.today}">Сегодня</button>
       <button class="btn small hide-mobile" data-act="move" data-id="${t.id}" data-date="${addDays(S.today, 1)}">Завтра</button></div>` : '';
@@ -982,7 +986,7 @@ function viewDay(d) {
       <div><h2>${heading}</h2><div class="sub">${heading === WD_LONG[wdIdx(d)] ? '' : `${WD_LONG[wdIdx(d)]}, `}${dayMonth(d)} · ${sub}</div></div>
       ${st.total || !past ? orb(pct) : ''}
     </div>
-    <ul class="group" data-drop="${past ? '' : d}">
+    <ul class="group" ${past ? '' : `data-list="${d}"`}>
       ${rows}${empty}
       ${past ? '' : addRow({ date: d, key: `add-${d}`, placeholder: d === S.today ? 'Что сделать сегодня?' : 'Новая задача' })}
     </ul>
@@ -1002,7 +1006,7 @@ function viewBoard(days) {
       <span class="vessel"><span class="water" style="${level(st.total ? st.done / st.total : 0)}"></span></span>
       <div class="col-head"><span class="wd">${WD_SHORT[wdIdx(d)]}</span><span class="num">${parse(d).getDate()}</span>
         <span class="cnt">${st.total ? `${st.done}/${st.total}` : ''}</span></div>
-      <ul class="group bare">${items.map((t) => taskItem(t, { showProject: true })).join('')}${ghosts}${previews}</ul>
+      <ul class="group bare" ${past ? '' : `data-list="${d}"`}>${items.map((t) => taskItem(t, { showProject: true })).join('')}${ghosts}${previews}</ul>
       ${past ? '' : `<form class="add" data-form="add" data-date="${d}" data-project=""><span class="plus">${I.plus}</span>
         <input name="title" placeholder="Добавить" autocomplete="off" data-focus="board-${d}"></form>`}
     </section>`;
@@ -1019,7 +1023,7 @@ function viewInbox() {
       <h1>Входящие</h1>
       <p class="lede">Сюда попадает всё, что пришло в голову. Запланируй на день или удали.</p>
     </div></header>
-    <ul class="group">
+    <ul class="group" data-list="inbox">
       ${items.map((t) => taskItem(t, { quick: true })).join('')}
       ${addRow({ key: 'add-inbox', placeholder: 'Записать мысль…' })}
     </ul>`;
@@ -1694,42 +1698,277 @@ document.addEventListener('keydown', (ev) => {
   }
 });
 
-/* ---------- Перетаскивание задач между днями ---------- */
+/* ---------- Перетаскивание: порядок внутри дня и перенос между днями ----------
+   Мышь: тянем сразу. Палец: долгое нажатие (~0,35 с), потом тянем — обычный
+   свайп по-прежнему прокручивает страницу. */
 
-let dragId = null;
+const SORT_STEP = 1024;
+const LONG_PRESS = 350;
 
-document.addEventListener('dragstart', (ev) => {
-  const li = ev.target.closest?.('.task[draggable="true"]');
-  if (!li) return;
-  dragId = li.dataset.id;
-  li.classList.add('dragging');
-  ev.dataTransfer.effectAllowed = 'move';
-  ev.dataTransfer.setData('text/plain', dragId);
+let press = null;          // нажатие, которое может стать перетаскиванием
+let suppressClick = false; // гасим клик, который браузер шлёт после броска
+
+const listOf = (zone) => (zone?.matches('[data-list]') ? zone : zone?.querySelector('ul[data-list]')) || null;
+const listDate = (list) => (list.dataset.list === 'inbox' ? null : list.dataset.list);
+const dragItems = (list) => Array.from(list.querySelectorAll(':scope > li.task[data-drag]:not(.drag-src)'));
+
+function scrollerOf(el) {
+  for (let n = el?.parentElement; n && n !== document.body; n = n.parentElement) {
+    const oy = getComputedStyle(n).overflowY;
+    if ((oy === 'auto' || oy === 'scroll') && n.scrollHeight > n.clientHeight) return n;
+  }
+  return document.scrollingElement;
+}
+
+document.addEventListener('pointerdown', (ev) => {
+  if (S.screen !== 'app' || DRAG.on || press) return;
+  if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+  const li = ev.target.closest?.('li.task[data-drag]');
+  if (!li || !li.closest('[data-list]') || ev.target.closest('button, a, input, textarea, select')) return;
+  press = { li, id: li.dataset.id, pid: ev.pointerId, touch: ev.pointerType !== 'mouse', x0: ev.clientX, y0: ev.clientY, x: ev.clientX, y: ev.clientY, timer: 0 };
+  if (press.touch) {
+    li.classList.add('drag-press');
+    press.timer = setTimeout(() => { if (press) beginDrag(); }, LONG_PRESS);
+  }
 });
 
-document.addEventListener('dragend', () => {
-  dragId = null;
-  document.querySelectorAll('.dragging, .drop-over').forEach((el) => el.classList.remove('dragging', 'drop-over'));
+document.addEventListener('pointermove', (ev) => {
+  if (!press || ev.pointerId !== press.pid) return;
+  press.x = ev.clientX; press.y = ev.clientY;
+  if (DRAG.on) { ev.preventDefault(); moveDrag(); return; }
+  const dist = Math.hypot(press.x - press.x0, press.y - press.y0);
+  if (press.touch) { if (dist > 8) cancelPress(); } // это прокрутка, а не перетаскивание
+  else if (dist > 5) beginDrag();
+}, { passive: false });
+
+document.addEventListener('pointerup', (ev) => {
+  if (!press || ev.pointerId !== press.pid) return;
+  if (DRAG.on) dropDrag(); else cancelPress();
+});
+document.addEventListener('pointercancel', (ev) => {
+  if (!press || ev.pointerId !== press.pid) return;
+  if (DRAG.on) dropDrag(true); else cancelPress();
 });
 
-document.addEventListener('dragover', (ev) => {
-  if (!dragId) return;
-  const zone = ev.target.closest?.('[data-drop]');
-  if (!zone || !zone.dataset.drop || zone.dataset.drop < S.today) return;
+// Пока палец тащит задачу, страница не прокручивается и не всплывает меню
+document.addEventListener('touchmove', (ev) => { if (DRAG.on) ev.preventDefault(); }, { passive: false });
+document.addEventListener('contextmenu', (ev) => { if (DRAG.on || press?.touch) ev.preventDefault(); });
+document.addEventListener('click', (ev) => {
+  if (!suppressClick) return;
+  suppressClick = false;
   ev.preventDefault();
-  ev.dataTransfer.dropEffect = 'move';
-  document.querySelectorAll('.drop-over').forEach((el) => el !== zone && el.classList.remove('drop-over'));
-  zone.classList.add('drop-over');
-});
+  ev.stopImmediatePropagation();
+}, true);
 
-document.addEventListener('drop', async (ev) => {
-  const zone = ev.target.closest?.('[data-drop]');
-  if (!dragId || !zone?.dataset.drop) return;
-  ev.preventDefault();
-  const id = dragId;
-  dragId = null;
-  await moveTask(id, zone.dataset.drop);
-});
+function cancelPress() {
+  if (!press) return;
+  clearTimeout(press.timer);
+  press.li.classList.remove('drag-press');
+  press = null;
+}
+
+function beginDrag() {
+  const { li } = press;
+  clearTimeout(press.timer);
+  li.classList.remove('drag-press');
+  if (!li.isConnected) { press = null; return; }
+  document.activeElement?.blur?.();
+  const r = li.getBoundingClientRect();
+  const list = li.closest('[data-list]');
+
+  // Летящая копия задачи — в той же «обёртке», чтобы выглядела так же
+  const inCol = !!li.closest('.col');
+  const ghost = document.createElement(inCol ? 'section' : 'div');
+  ghost.className = `drag-ghost${inCol ? ' col' : ''}`;
+  const ul = document.createElement('ul');
+  ul.className = 'group bare';
+  const copy = li.cloneNode(true);
+  copy.removeAttribute('data-key');
+  copy.querySelectorAll('[data-act]').forEach((n) => n.removeAttribute('data-act'));
+  ul.appendChild(copy);
+  ghost.appendChild(ul);
+  Object.assign(ghost.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px` });
+  document.body.appendChild(ghost);
+
+  const slot = document.createElement('li');
+  slot.className = 'drag-slot';
+  slot.style.height = `${r.height}px`;
+  li.before(slot);
+  li.classList.add('drag-src');
+
+  Object.assign(DRAG, {
+    on: true, pending: false, id: press.id, li, ghost, slot, list,
+    fromDate: listDate(list), fromIndex: indexInList(list, slot),
+    dx: press.x - r.left, dy: press.y - r.top, overDay: null, raf: 0,
+  });
+  document.body.classList.add('is-dragging');
+  navigator.vibrate?.(8);
+  ghost.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.035)' }], { duration: 220, easing: SPRING, fill: 'forwards' });
+  moveDrag();
+  autoScroll();
+}
+
+const indexInList = (list, slot) => {
+  let i = 0;
+  for (const n of list.children) { if (n === slot) return i; if (n.matches('li.task[data-drag]:not(.drag-src)')) i++; }
+  return i;
+};
+
+function moveDrag() {
+  const { ghost } = DRAG;
+  ghost.style.left = `${press.x - DRAG.dx}px`;
+  ghost.style.top = `${press.y - DRAG.dy}px`;
+
+  const el = document.elementFromPoint(press.x, press.y);
+  const zone = el?.closest('[data-list], [data-drop]');
+  const list = listOf(zone);
+
+  // Капсула дня в полосе недели: бросить задачу на этот день
+  const dayBtn = !list && zone?.matches('.day[data-drop]') && zone.dataset.drop >= S.today ? zone : null;
+  if (dayBtn !== DRAG.overDay) {
+    DRAG.overDay?.classList.remove('drop-over');
+    dayBtn?.classList.add('drop-over');
+    DRAG.overDay = dayBtn;
+  }
+  if (list) placeSlot(list, press.y);
+}
+
+/** Ставит пустое место в список туда, где сейчас палец/курсор. */
+function placeSlot(list, y) {
+  const items = dragItems(list);
+  let before = null;
+  for (const n of items) {
+    const r = n.getBoundingClientRect();
+    if (y < r.top + r.height / 2) { before = n; break; }
+  }
+  const { slot } = DRAG;
+  let ref;
+  if (before) ref = before;
+  else if (items.length) ref = items[items.length - 1].nextSibling;
+  else ref = list.firstChild;
+  if (ref === slot || (slot.parentNode === list && slot.nextSibling === ref)) return;
+
+  // Соседи плавно расступаются
+  const moved = [...dragItems(list), ...(slot.parentNode && slot.parentNode !== list ? dragItems(slot.parentNode) : [])];
+  const first = new Map(moved.map((n) => [n, n.getBoundingClientRect().top]));
+  list.insertBefore(slot, ref);
+  DRAG.list = list;
+  if (reduceMotion.matches) return;
+  for (const n of moved) {
+    const dy = first.get(n) - n.getBoundingClientRect().top;
+    if (Math.abs(dy) > 1) n.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration: 260, easing: SPRING });
+  }
+}
+
+function autoScroll() {
+  if (!DRAG.on) return;
+  const sc = scrollerOf(DRAG.list);
+  const isDoc = sc === document.scrollingElement;
+  const top = isDoc ? 0 : sc.getBoundingClientRect().top;
+  const bottom = isDoc ? window.innerHeight : sc.getBoundingClientRect().bottom;
+  const edge = 70;
+  let v = 0;
+  if (press.y < top + edge) v = -Math.ceil((top + edge - press.y) / 5);
+  else if (press.y > bottom - edge) v = Math.ceil((press.y - (bottom - edge)) / 5);
+  if (v) { sc.scrollTop += Math.max(-18, Math.min(18, v)); moveDrag(); }
+  DRAG.raf = requestAnimationFrame(autoScroll);
+}
+
+function dropDrag(cancelled = false) {
+  const { li, ghost, slot, overDay, id } = DRAG;
+  cancelAnimationFrame(DRAG.raf);
+  overDay?.classList.remove('drop-over');
+  document.body.classList.remove('is-dragging');
+  if (press.touch || Math.hypot(press.x - press.x0, press.y - press.y0) > 3) suppressClick = true;
+  setTimeout(() => { suppressClick = false; }, 0);
+  press = null;
+
+  // Куда бросили
+  let plan = null;
+  const t = byId(S.tasks, id);
+  if (!cancelled && t) {
+    if (overDay) {
+      plan = { date: overDay.dataset.drop, end: true };
+    } else if (slot.parentNode) {
+      const list = slot.parentNode;
+      const ids = [];
+      for (const n of list.children) {
+        if (n === slot) ids.push(id);
+        else if (n.matches('li.task[data-drag]:not(.drag-src)')) ids.push(n.dataset.id);
+      }
+      plan = { date: listDate(list), ids, desc: list.dataset.list === 'inbox', moved: list !== li.parentNode || indexInList(list, slot) !== DRAG.fromIndex };
+    }
+  }
+
+  // Возвращаем строку на новое место — оттуда её подхватит перерисовка
+  if (plan && !plan.end) slot.replaceWith(li); else slot.remove();
+  li.classList.remove('drag-src');
+  DRAG.on = false;
+
+  // Копия мягко садится на место
+  const target = plan?.end ? overDay : li;
+  const to = target?.isConnected ? target.getBoundingClientRect() : null;
+  const from = ghost.getBoundingClientRect();
+  if (to && !reduceMotion.matches) {
+    const k = plan?.end ? 0.3 : 1;
+    const tx = plan?.end ? to.left + to.width / 2 - from.left - from.width / 2 : to.left - from.left;
+    const ty = plan?.end ? to.top + to.height / 2 - from.top - from.height / 2 : to.top - from.top;
+    ghost.getAnimations().forEach((a) => a.cancel());
+    ghost.animate([{ transform: 'scale(1.035)', opacity: 1 }, { transform: `translate(${tx}px, ${ty}px) scale(${k})`, opacity: plan?.end ? 0 : 1 }],
+      { duration: plan?.end ? 380 : 260, easing: SPRING, fill: 'forwards' }).onfinish = () => ghost.remove();
+  } else ghost.remove();
+
+  if (plan) commitDrop(t, plan);
+  else if (DRAG.pending) render();
+  DRAG.pending = false;
+}
+
+/** Сохраняет новый день и место задачи. Порядок хранится в поле sort. */
+async function commitDrop(t, plan) {
+  const { date } = plan;
+  if (date && date < S.today) { toast('Нельзя перенести на прошедший день'); render(); return; }
+  const dateChanged = (t.date || null) !== date;
+  if (!dateChanged && !plan.moved && !plan.end) { render(); return; }
+
+  const sortOf = (tid) => byId(S.tasks, tid)?.sort ?? 0;
+  let sort = t.sort;
+  let reseq = null;
+
+  if (plan.end) {
+    const others = tasksOn(date).filter((x) => x.status === 'open' && x.id !== t.id);
+    sort = others.length ? Math.max(...others.map((x) => x.sort)) + SORT_STEP : Date.now();
+  } else {
+    const i = plan.ids.indexOf(t.id);
+    const prev = i > 0 ? sortOf(plan.ids[i - 1]) : null;
+    const next = i < plan.ids.length - 1 ? sortOf(plan.ids[i + 1]) : null;
+    const dir = plan.desc ? -1 : 1; // во Входящих новые сверху — порядок обратный
+    if (prev !== null && next !== null) {
+      sort = (prev + next) / 2;
+      if (Math.abs(next - prev) < 1e-3 || sort === prev || sort === next) reseq = plan.ids;
+    } else if (prev !== null) sort = prev + dir * SORT_STEP;
+    else if (next !== null) sort = next - dir * SORT_STEP;
+  }
+
+  const patch = { sort };
+  if (dateChanged) {
+    patch.date = date;
+    if (date && !t.original_date) patch.original_date = date;
+  }
+
+  if (reseq) {
+    // Места между соседями не осталось — раздаём всем задачам дня новые номера
+    const base = plan.desc ? Math.max(...reseq.map(sortOf)) : Math.min(...reseq.map(sortOf));
+    const updates = reseq.map((tid, k) => ({ id: tid, sort: base + (plan.desc ? -k : k) * SORT_STEP }));
+    if (dateChanged) Object.assign(t, { date: patch.date, ...(patch.original_date ? { original_date: patch.original_date } : {}) });
+    for (const u of updates) { const x = byId(S.tasks, u.id); if (x) x.sort = u.sort; }
+    render();
+    await persist(() => Promise.all(updates.map((u) => api.update('tasks', u.id, u.id === t.id ? { ...patch, sort: u.sort } : { sort: u.sort }))));
+  } else {
+    await patchTask(t.id, patch);
+  }
+
+  if (dateChanged) toast(date ? `Перенесено: ${relDay(date).toLowerCase()}` : 'Перенесено во Входящие');
+}
 
 /* ==========================================================================
    Запуск
