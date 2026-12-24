@@ -997,6 +997,22 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; -webkit-user
 .col .task.ghost .task-meta { display: none; }
 .col .task.ghost { opacity: 0.7; }
 .col .task-meta { font-size: 11px; margin-top: 2px; gap: 2px 8px; }
+.revive {
+  display: flex; align-items: center; gap: 8px;
+  margin: 0; padding: 0 13px; height: 42px;
+  border: 0; border-top: 1px solid var(--hair);
+  background: none; color: var(--text-2, rgba(255,255,255,.7));
+  font: inherit; font-size: 12.5px; font-weight: 500; letter-spacing: 0.01em;
+  cursor: pointer; text-align: left; transition: color 0.2s, background 0.25s;
+}
+.col .revive { margin-top: auto; }
+.revive span { white-space: nowrap; }
+.revive .cnt { margin-left: auto; color: var(--text-3); font-size: 11px; }
+.revive .ic { width: 15px; height: 15px; flex: none; color: var(--aqua); }
+.revive:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+.revive.wide { width: 100%; height: 48px; margin: 10px 0 0; padding: 0 18px; border: 0; border-radius: 16px; background: var(--glass); box-shadow: var(--glass-shadow); font-size: 14px; }
+.task.ghost.missed { cursor: grab; }
+.task.ghost.missed .task-body { cursor: pointer; }
 .col .add { height: 42px; padding: 0 11px; gap: 9px; margin-top: auto; border-top: 1px solid var(--hair); }
 .col .add::before { display: none; }
 .col .add input { font-size: 13px; }

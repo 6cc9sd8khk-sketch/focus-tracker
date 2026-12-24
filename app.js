@@ -1,4 +1,4 @@
-import { CONFIG } from './config.js?v=2';
+import { CONFIG } from './config.js?v=3';
 
 /* ==========================================================================
    Утилиты
@@ -342,6 +342,32 @@ async function moveTask(id, date) {
   await patchTask(id, patch);
   if (date) toast(`Перенесено: ${relDay(date).toLowerCase()}`);
   else toast('Перенесено во Входящие');
+}
+
+/** Последнее место в дне: новая задача встаёт в конец списка. */
+function endSort(date, skipId) {
+  const others = S.tasks.filter((x) => x.status === 'open' && x.date === date && x.id !== skipId);
+  return others.length ? Math.max(...others.map((x) => x.sort)) + SORT_STEP : Date.now();
+}
+
+/** Пропущенный повтор снова в работе — на выбранный день (или во Входящие). */
+async function reviveTask(id, date, quiet = false) {
+  const t = byId(S.tasks, id);
+  if (!t || t.status !== 'missed') return;
+  if (date && date < S.today) { toast('Нельзя перенести на прошедший день'); return; }
+  await patchTask(id, { status: 'open', date, sort: endSort(date, id), carry_count: t.carry_count + 1 });
+  if (!quiet) toast(date ? `Перенесено: ${relDay(date).toLowerCase()}` : 'Перенесено во Входящие');
+}
+
+/** Все пропущенные задачи дня — на сегодня. */
+async function reviveDay(d) {
+  const list = missedOn(d);
+  if (!list.length) return;
+  let sort = endSort(S.today);
+  for (const t of list) { Object.assign(t, { status: 'open', date: S.today, sort, carry_count: t.carry_count + 1 }); sort += SORT_STEP; }
+  render();
+  await persist(() => Promise.all(list.map((t) => api.update('tasks', t.id, { status: 'open', date: t.date, sort: t.sort, carry_count: t.carry_count }))));
+  toast(`На сегодня: ${list.length} ${plural(list.length, 'задача', 'задачи', 'задач')}`);
 }
 
 async function deleteTask(id) {
@@ -876,7 +902,8 @@ function taskItem(t, opts = {}) {
 }
 
 function ghostItem(t, text) {
-  return `<li class="task ghost" data-key="g:${t.id}"><span class="ghost-mark">${t.status === 'missed' ? I.x : I.forward}</span>
+  const drag = t.status === 'missed' ? `data-drag data-id="${t.id}" title="Перетащи на сегодня или другой день"` : '';
+  return `<li class="task ghost ${t.status === 'missed' ? 'missed' : ''}" data-key="g:${t.id}" ${drag}><span class="ghost-mark">${t.status === 'missed' ? I.x : I.forward}</span>
     <div class="task-body" data-act="edit" data-id="${t.id}"><div class="task-title"><span>${esc(t.title)}</span></div><div class="task-meta">${text}</div></div></li>`;
 }
 
@@ -990,6 +1017,7 @@ function viewDay(d) {
       ${rows}${empty}
       ${past ? '' : addRow({ date: d, key: `add-${d}`, placeholder: d === S.today ? 'Что сделать сегодня?' : 'Новая задача' })}
     </ul>
+    ${past && missedOn(d).length ? `<button class="revive wide" data-act="revive-day" data-date="${d}">${I.forward}<span>Перенести незаконченное на сегодня · ${missedOn(d).length}</span></button>` : ''}
     ${!past && d === S.today && openTasks().some((t) => t.carry_count >= 3 && t.date === d)
       ? `<p class="note">Задачи с ${I.carry.replace('class="ic"', 'class="ic" style="width:12px;height:12px;vertical-align:-1px"')} переливаются из дня в день. Может, разбить их на шаги поменьше или убрать во Входящие?</p>` : ''}
   </div>`;
@@ -1007,6 +1035,7 @@ function viewBoard(days) {
       <div class="col-head"><span class="wd">${WD_SHORT[wdIdx(d)]}</span><span class="num">${parse(d).getDate()}</span>
         <span class="cnt">${st.total ? `${st.done}/${st.total}` : ''}</span></div>
       <ul class="group bare" ${past ? '' : `data-list="${d}"`}>${items.map((t) => taskItem(t, { showProject: true })).join('')}${ghosts}${previews}</ul>
+      ${past && missedOn(d).length ? `<button class="revive" data-act="revive-day" data-date="${d}">${I.forward}<span>На сегодня</span><span class="cnt tnum">${missedOn(d).length}</span></button>` : ''}
       ${past ? '' : `<form class="add" data-form="add" data-date="${d}" data-project=""><span class="plus">${I.plus}</span>
         <input name="title" placeholder="Добавить" autocomplete="off" data-focus="board-${d}"></form>`}
     </section>`;
@@ -1366,7 +1395,8 @@ function chartWeeks(endWs, metric) {
 function openEditor(id) {
   const t = byId(S.tasks, id);
   if (!t) return;
-  S.ed = { id, title: t.title, notes: t.notes, date: t.date, project_id: t.project_id };
+  // У пропущенной задачи день не выбран: undefined — «оставить как есть».
+  S.ed = { id, title: t.title, notes: t.notes, date: t.status === 'missed' ? undefined : t.date, project_id: t.project_id };
   renderSheet();
   setTimeout(() => { const el = $('#ed-title'); if (el && window.matchMedia('(min-width: 861px)').matches) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }, 30);
 }
@@ -1394,7 +1424,7 @@ function renderSheet() {
   if (!t) { S.ed = null; closeSheetDom(root); return; }
   if (root.classList.contains('closing')) { sheetToken++; root.innerHTML = ''; root.classList.remove('closing'); }
   const e = S.ed;
-  const locked = t.status === 'missed' || t.status === 'cancelled';
+  const locked = t.status === 'cancelled';
 
   const dayChips = Array.from({ length: 7 }, (_, i) => addDays(S.today, i)).map((d) => {
     const txt = d === S.today ? 'Сегодня' : d === addDays(S.today, 1) ? 'Завтра' : `${WD_SHORT[wdIdx(d)]} ${parse(d).getDate()}`;
@@ -1407,7 +1437,7 @@ function renderSheet() {
 
   const info = [];
   if (t.status === 'done' && t.done_at) info.push(`Выполнено ${relDay(iso(new Date(t.done_at))).toLowerCase()}`);
-  if (t.status === 'missed') info.push('Пропущено');
+  if (t.status === 'missed') info.push(`Пропущено ${relDay(t.date).toLowerCase()}`);
   if (t.carry_count) info.push(`Переносилась ${t.carry_count} ${plural(t.carry_count, 'раз', 'раза', 'раз')}`);
   if (t.original_date && t.original_date !== t.date) info.push(`изначально на ${relDay(t.original_date).toLowerCase()}`);
   const rule = t.recurring_id && byId(S.recurring, t.recurring_id);
@@ -1421,9 +1451,9 @@ function renderSheet() {
       <input id="ed-title" class="sheet-title" value="${esc(e.title)}" placeholder="Название" autocomplete="off" enterkeyhint="done">
       <textarea id="ed-notes" class="sheet-notes" placeholder="Заметка">${esc(e.notes)}</textarea>
       ${locked ? '' : `<div class="sheet-section">
-        <div class="field-label">День</div>
+        <div class="field-label">${t.status === 'missed' ? 'Перенести на день' : 'День'}</div>
         <div class="chips">${dayChips}
-          <button type="button" class="chip ${!e.date ? 'on' : ''}" data-act="ed-date" data-date="">Без даты</button>
+          <button type="button" class="chip ${e.date === null ? 'on' : ''}" data-act="ed-date" data-date="">Без даты</button>
           <input type="date" class="text-input ${custom ? 'on' : ''}" id="ed-date-input" min="${S.today}" value="${e.date && custom ? e.date : ''}" aria-label="Другая дата">
         </div>
       </div>`}
@@ -1452,7 +1482,8 @@ async function saveEditor() {
   if ((e.project_id || null) !== (t.project_id || null)) patch.project_id = e.project_id || null;
   const dateChanged = (e.date || null) !== (t.date || null) && t.status !== 'missed' && t.status !== 'cancelled';
   if (Object.keys(patch).length) await patchTask(t.id, patch);
-  if (dateChanged) await moveTask(t.id, e.date || null);
+  if (t.status === 'missed' && e.date !== undefined) await reviveTask(t.id, e.date || null);
+  else if (dateChanged) await moveTask(t.id, e.date || null);
 }
 
 /* ---------- Вход и настройка ---------- */
@@ -1563,6 +1594,7 @@ document.addEventListener('click', async (ev) => {
     }
     case 'edit': openEditor(id); break;
     case 'move': await moveTask(id, el.dataset.date || null); break;
+    case 'revive-day': await reviveDay(el.dataset.date); break;
 
     case 'ed-close': S.ed = null; renderSheet(); break;
     case 'ed-save': await saveEditor(); break;
@@ -1709,7 +1741,7 @@ let press = null;          // нажатие, которое может стат
 let suppressClick = false; // гасим клик, который браузер шлёт после броска
 
 const listOf = (zone) => (zone?.matches('[data-list]') ? zone : zone?.querySelector('ul[data-list]')) || null;
-const listDate = (list) => (list.dataset.list === 'inbox' ? null : list.dataset.list);
+const listDate = (list) => (list.dataset.list === 'inbox' ? null : list.dataset.list || undefined);
 const dragItems = (list) => Array.from(list.querySelectorAll(':scope > li.task[data-drag]:not(.drag-src)'));
 
 function scrollerOf(el) {
@@ -1724,7 +1756,7 @@ document.addEventListener('pointerdown', (ev) => {
   if (S.screen !== 'app' || DRAG.on || press) return;
   if (ev.pointerType === 'mouse' && ev.button !== 0) return;
   const li = ev.target.closest?.('li.task[data-drag]');
-  if (!li || !li.closest('[data-list]') || ev.target.closest('button, a, input, textarea, select')) return;
+  if (!li || !(li.closest('[data-list]') || li.classList.contains('missed')) || ev.target.closest('button, a, input, textarea, select')) return;
   press = { li, id: li.dataset.id, pid: ev.pointerId, touch: ev.pointerType !== 'mouse', x0: ev.clientX, y0: ev.clientY, x: ev.clientX, y: ev.clientY, timer: 0 };
   if (press.touch) {
     li.classList.add('drag-press');
@@ -1774,7 +1806,7 @@ function beginDrag() {
   if (!li.isConnected) { press = null; return; }
   document.activeElement?.blur?.();
   const r = li.getBoundingClientRect();
-  const list = li.closest('[data-list]');
+  const list = li.closest('[data-list]') || li.parentElement;
 
   // Летящая копия задачи — в той же «обёртке», чтобы выглядела так же
   const inCol = !!li.closest('.col');
@@ -1798,7 +1830,7 @@ function beginDrag() {
 
   Object.assign(DRAG, {
     on: true, pending: false, id: press.id, li, ghost, slot, list,
-    fromDate: listDate(list), fromIndex: indexInList(list, slot),
+    fromIndex: indexInList(list, slot),
     dx: press.x - r.left, dy: press.y - r.top, overDay: null, raf: 0,
   });
   document.body.classList.add('is-dragging');
@@ -1896,7 +1928,8 @@ function dropDrag(cancelled = false) {
         if (n === slot) ids.push(id);
         else if (n.matches('li.task[data-drag]:not(.drag-src)')) ids.push(n.dataset.id);
       }
-      plan = { date: listDate(list), ids, desc: list.dataset.list === 'inbox', moved: list !== li.parentNode || indexInList(list, slot) !== DRAG.fromIndex };
+      if (!list.matches('[data-list]')) plan = null; // вернули на прошедший день — ничего не меняем
+      else plan = { date: listDate(list), ids, desc: list.dataset.list === 'inbox', moved: list !== li.parentNode || indexInList(list, slot) !== DRAG.fromIndex };
     }
   }
 
@@ -1927,7 +1960,8 @@ function dropDrag(cancelled = false) {
 async function commitDrop(t, plan) {
   const { date } = plan;
   if (date && date < S.today) { toast('Нельзя перенести на прошедший день'); render(); return; }
-  const dateChanged = (t.date || null) !== date;
+  const revive = t.status === 'missed'; // пропущенный повтор снова в работе
+  const dateChanged = revive || (t.date || null) !== date;
   if (!dateChanged && !plan.moved && !plan.end) { render(); return; }
 
   const sortOf = (tid) => byId(S.tasks, tid)?.sort ?? 0;
@@ -1936,7 +1970,7 @@ async function commitDrop(t, plan) {
 
   if (plan.end) {
     const others = tasksOn(date).filter((x) => x.status === 'open' && x.id !== t.id);
-    sort = others.length ? Math.max(...others.map((x) => x.sort)) + SORT_STEP : Date.now();
+    sort = endSort(date, t.id);
   } else {
     const i = plan.ids.indexOf(t.id);
     const prev = i > 0 ? sortOf(plan.ids[i - 1]) : null;
@@ -1954,12 +1988,13 @@ async function commitDrop(t, plan) {
     patch.date = date;
     if (date && !t.original_date) patch.original_date = date;
   }
+  if (revive) Object.assign(patch, { status: 'open', carry_count: t.carry_count + 1 });
 
   if (reseq) {
     // Места между соседями не осталось — раздаём всем задачам дня новые номера
     const base = plan.desc ? Math.max(...reseq.map(sortOf)) : Math.min(...reseq.map(sortOf));
     const updates = reseq.map((tid, k) => ({ id: tid, sort: base + (plan.desc ? -k : k) * SORT_STEP }));
-    if (dateChanged) Object.assign(t, { date: patch.date, ...(patch.original_date ? { original_date: patch.original_date } : {}) });
+    if (dateChanged) { const { sort: _s, ...rest } = patch; Object.assign(t, rest); }
     for (const u of updates) { const x = byId(S.tasks, u.id); if (x) x.sort = u.sort; }
     render();
     await persist(() => Promise.all(updates.map((u) => api.update('tasks', u.id, u.id === t.id ? { ...patch, sort: u.sort } : { sort: u.sort }))));
